@@ -70,6 +70,54 @@ describe("subscription service", () => {
     expect(snapshot.planType).toBeUndefined();
   });
 
+  it.each(["acct_plus", undefined])("uses subscription details when the personal workspace also has a default alias (%s)", async (accountId) => {
+    const personal = {
+      account: { account_id: "acct_plus", structure: "personal", plan_type: "plus" },
+      entitlement: { subscription_plan: "plus", expires_at: "2099-01-01T00:00:00Z" }
+    };
+    fetchWithTimeoutMock
+      .mockResolvedValueOnce(Response.json({
+        accounts: {
+          acct_team: { account: { account_id: "acct_team", structure: "workspace", plan_type: "team" } },
+          default: personal,
+          acct_plus: personal
+        },
+        account_ordering: ["default", "acct_team", "acct_plus"]
+      }))
+      .mockResolvedValueOnce(Response.json({
+        account_id: "acct_plus", subscription_plan: "plus", active_until: "2099-02-01T00:00:00Z"
+      }));
+
+    expect(await fetchSubscriptionStatus("access-token", accountId)).toMatchObject({
+      source: "subscription", accountId: "acct_plus", subscriptionActiveUntil: "2099-02-01T00:00:00Z"
+    });
+    expect(fetchWithTimeoutMock).toHaveBeenCalledTimes(2);
+    const detailUrl = new URL(fetchWithTimeoutMock.mock.calls[1]?.[0] as string);
+    expect(detailUrl.pathname).toBe("/backend-api/subscriptions");
+    expect(detailUrl.searchParams.get("account_id")).toBe("acct_plus");
+  });
+
+  it("requires matching organization details when default shares an ID but represents another workspace", async () => {
+    fetchWithTimeoutMock
+      .mockResolvedValueOnce(Response.json({
+        accounts: {
+          acct_shared: {
+            account: { account_id: "acct_shared", organization_id: "org_target", structure: "personal", plan_type: "plus" },
+            entitlement: { subscription_plan: "plus", expires_at: "2099-01-01T00:00:00Z" }
+          },
+          default: {
+            account: { account_id: "acct_shared", organization_id: "org_other", structure: "personal", plan_type: "plus" }
+          }
+        }
+      }))
+      .mockResolvedValueOnce(Response.json({ account_id: "acct_shared", active_until: "2099-02-01T00:00:00Z" }));
+
+    expect(await fetchSubscriptionStatus("access-token", "acct_shared", "org_target")).toMatchObject({
+      source: "entitlement", accountId: "acct_shared", subscriptionActiveUntil: "2099-01-01T00:00:00Z"
+    });
+    expect(fetchWithTimeoutMock).toHaveBeenCalledTimes(2);
+  });
+
   it.each([new Response(null, { status: 403 }), new Response(JSON.stringify({ active_until: "invalid" }))])(
     "keeps the current matched entitlement when subscription details are unavailable or invalid",
     async (details) => {

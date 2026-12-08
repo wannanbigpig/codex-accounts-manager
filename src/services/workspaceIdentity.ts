@@ -27,14 +27,42 @@ export function selectAccountCheckWorkspace(
   const accountId = hints.accountId?.trim();
   const organizationId = hints.organizationId?.trim();
   const records = collectWorkspaces(payload, accountId, organizationId);
-  const workspace = matchWorkspace(records, payload, { ...hints, accountId, organizationId });
+  const distinctRecords = withoutDuplicatePersonalDefault(records);
+  // With no hints, keep honoring the original ordering and default markers.
+  const hasHints = [accountId, organizationId, hints.name?.trim(), hints.structure?.trim()].some(Boolean);
+  const matchRecords = hasHints ? distinctRecords : records;
+  const workspace = matchWorkspace(matchRecords, payload, { ...hints, accountId, organizationId });
   if (!workspace) {
     return undefined;
   }
   const sharedAccountId = Boolean(
-    workspace.accountId && records.some((other) => other !== workspace && other.accountId === workspace.accountId)
+    workspace.accountId && distinctRecords.filter((other) => other.accountId === workspace.accountId).length > 1
   );
   return { workspace, sharedAccountId };
+}
+
+function withoutDuplicatePersonalDefault(records: AccountCheckWorkspace[]): AccountCheckWorkspace[] {
+  const alias = records.find((workspace) => workspace.key === "default");
+  if (!alias?.accountId || alias.kind !== "personal") {
+    return records;
+  }
+
+  const canonical = records.find((workspace) =>
+    workspace !== alias && workspace.key === alias.accountId && workspace.accountId === alias.accountId &&
+    workspace.kind === "personal" && workspace.organizationId === alias.organizationId
+  );
+  if (!canonical) {
+    return records;
+  }
+  if (alias.name && canonical.name && alias.name.toLowerCase() !== canonical.name.toLowerCase()) {
+    return records;
+  }
+  const aliasWorkspaceId = readWorkspaceString(alias, ["workspace_id"]);
+  const canonicalWorkspaceId = readWorkspaceString(canonical, ["workspace_id"]);
+  if (aliasWorkspaceId && canonicalWorkspaceId && aliasWorkspaceId !== canonicalWorkspaceId) {
+    return records;
+  }
+  return records.filter((workspace) => workspace !== alias);
 }
 
 export function asAccountCheckRecord(value: unknown): AccountRecord | undefined {
