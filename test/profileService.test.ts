@@ -239,6 +239,25 @@ describe("fetchRemoteAccountProfile", () => {
       .toMatchObject({ accountId: "acct_target", organizationId: "org_target", accountName: "New Name" });
   });
 
+  it("uses the saved name when the default and ID-keyed workspaces have different names", async () => {
+    const tokens: CodexTokens = {
+      idToken: createJwt({}),
+      accessToken: createJwt({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_shared" } }),
+      accountId: "acct_shared"
+    };
+    fetchWithTimeoutMock.mockResolvedValueOnce(Response.json({
+      accounts: {
+        acct_shared: { account: { account_id: "acct_shared", name: "Garden", structure: "personal" } },
+        default: { account: { account_id: "acct_shared", name: "Home", structure: "personal" } }
+      }
+    }));
+
+    const profile = await fetchRemoteAccountProfile(tokens, {
+      forceRefresh: true, preferredAccountName: "Home", preferredAccountStructure: "personal"
+    });
+    expect(profile?.accountName).toBe("Home");
+  });
+
   it("rejects the same accountId when the response identifies a different organization", async () => {
     const tokens: CodexTokens = {
       idToken: createJwt({ email: "dev@example.com", "https://api.openai.com/auth": { organization_id: "org_target" } }),
