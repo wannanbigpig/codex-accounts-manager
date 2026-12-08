@@ -4,7 +4,7 @@
 
 VS Code 扩展，用于管理多个 Codex 账号、查看配额总览，并快速切换当前生效的全局 `auth.json`。
 
-![Version](https://img.shields.io/badge/version-0.1.22-blue)
+![Version](https://img.shields.io/badge/version-0.1.23-blue)
 ![VS Code](https://img.shields.io/badge/VS%20Code-%5E1.96.0-007acc)
 ![License](https://img.shields.io/github/license/wannanbigpig/codex-accounts-manager)
 ![Stars](https://img.shields.io/github/stars/wannanbigpig/codex-accounts-manager?style=flat)

@@ -2,13 +2,13 @@
   "version": "1.0",
   "announcements": [
     {
-      "id": "ann-2026-11-codex-tools-0-1-22-account-quota",
+      "id": "ann-2026-12-codex-tools-0-1-23-subscription-expiry",
       "type": "feature",
       "priority": 610,
-      "releaseVersion": "0.1.22",
-      "title": "Codex Accounts Manager 0.1.22 — account and quota updates",
-      "summary": "Adds device-code sign-in, quota trends, and per-credit resets while improving workspace isolation and refresh reliability.",
-      "content": "1. Sign in with a device code when the OAuth callback is unavailable. Reauthorize an existing account and preview imports before saving.\n2. Keep Personal and Business subscription, credit, and quota data separate. Quota refresh retries once after renewing an expired token and respects rate-limit retry times.\n3. View official lifetime token totals and local quota trends in account details.\n4. Use a specific reset credit, browse reset history, and refresh the two-hour cache on demand. A retry after a timeout keeps the same credit and request.\n5. Wakeup checks recognize more response formats and report interrupted streams as failures.",
+      "releaseVersion": "0.1.23",
+      "title": "Codex Accounts Manager 0.1.23 — subscription expiry fix",
+      "summary": "Fixes subscription expiry refresh for personal workspaces returned under two keys.",
+      "content": "When the account service returns the same personal workspace under both its account ID and the default key, refreshing can now retrieve the subscription details. After upgrading, select Sync account information on the affected account to refresh its subscription expiry.",
       "targetVersions": "*",
       "targetLanguages": [
         "*"
@@ -16,13 +16,13 @@
       "showOnce": true,
       "popup": true,
       "pinned": true,
-      "createdAt": "2026-11-25T00:00:00Z",
+      "createdAt": "2026-12-08T00:00:00Z",
       "expiresAt": null,
       "locales": {
         "zh": {
-          "title": "Codex Accounts Manager 0.1.22 — 账号与配额更新",
-          "summary": "新增设备码登录、配额趋势和逐卡兑换，优化工作区隔离与刷新可靠性。",
-          "content": "1. OAuth 回调不可用时可用设备码登录。支持重新授权原账号，以及确认导入前的只读预检。\n2. 分开显示 Personal 和 Business 的订阅、积分和配额。配额刷新在令牌过期时续期重试一次，并遵守服务端限流重试时间。\n3. 账号详情可查看官方累计 Token 和本地配额趋势。\n4. 可指定重置卡兑换、查看发放及兑换历史。弹窗缓存两小时，可随时手动刷新。兑换超时后重试会沿用原卡片和请求 ID。\n5. 唤醒兼容更多响应格式，断流会记录为失败。"
+          "title": "Codex Accounts Manager 0.1.23 — 订阅到期日修复",
+          "summary": "修复个人工作区重复返回时无法更新订阅到期日的问题。",
+          "content": "当账号接口同时用账号 ID 和 default 返回同一个个人工作区时，刷新会继续查询订阅明细。升级后，请在受影响账号上点击「同步账号信息」，重新查询订阅到期日。"
         }
       }
     },
