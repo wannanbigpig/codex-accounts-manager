@@ -10,7 +10,7 @@ VS Code 扩展，用于管理多个 Codex 账号、查看配额总览，并快�
 ![Stars](https://img.shields.io/github/stars/wannanbigpig/codex-accounts-manager?style=flat)
 ![Last Commit](https://img.shields.io/github/last-commit/wannanbigpig/codex-accounts-manager)
 
-**Sponsor（付费赞助）** · [Shuriken](https://shuriken.sh/?utm_source=codex-accounts-manager&utm_medium=readme&utm_campaign=sponsor)：在 Shuriken 内运行的 Claude Code 或 Codex 会话，可在已连接的账号之间自动切换。
+**Sponsor** · [Shuriken](https://shuriken.sh/?utm_source=codex-accounts-manager&utm_medium=readme&utm_campaign=sponsor)：一个 Claude 或 Codex 账号用完时，对话会自动换到下一个账号继续。
 
 ---
 
