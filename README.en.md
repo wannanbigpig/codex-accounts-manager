@@ -10,6 +10,8 @@ VS Code extension for managing multiple Codex accounts, viewing quota usage, and
 ![Stars](https://img.shields.io/github/stars/wannanbigpig/codex-accounts-manager?style=flat)
 ![Last Commit](https://img.shields.io/github/last-commit/wannanbigpig/codex-accounts-manager)
 
+**Sponsor** · [Shuriken](https://shuriken.sh/?utm_source=codex-accounts-manager&utm_medium=readme&utm_campaign=sponsor): When a Claude or Codex account reaches its limit, Shuriken automatically continues the conversation with the next account.
+
 ---
 
 Manage multiple Codex accounts inside VS Code, inspect quota usage, switch the active global account, and monitor key quota data from the status bar.
