@@ -2,13 +2,13 @@
   "version": "1.0",
   "announcements": [
     {
-      "id": "ann-2026-12-codex-tools-0-1-23-subscription-expiry",
+      "id": "ann-2026-12-codex-tools-0-1-24-workspace-quota",
       "type": "feature",
       "priority": 610,
-      "releaseVersion": "0.1.23",
-      "title": "Codex Accounts Manager 0.1.23 — subscription expiry fix",
-      "summary": "Fixes subscription expiry refresh for personal workspaces returned under two keys.",
-      "content": "When the account service returns the same personal workspace under both its account ID and the default key, refreshing can now retrieve the subscription details. After upgrading, select Sync account information on the affected account to refresh its subscription expiry.",
+      "releaseVersion": "0.1.24",
+      "title": "Codex Accounts Manager 0.1.24 — account import and quota refresh",
+      "summary": "Import the current login without mixing up Personal and Business quotas.",
+      "content": "The dashboard now shows the saved account while quota refresh continues. If an account reports a workspace mismatch, select Reauthorize on its card and choose the matching email and workspace in the browser.",
       "targetVersions": "*",
       "targetLanguages": [
         "*"
@@ -16,13 +16,13 @@
       "showOnce": true,
       "popup": true,
       "pinned": true,
-      "createdAt": "2026-12-08T00:00:00Z",
+      "createdAt": "2026-12-28T00:00:00Z",
       "expiresAt": null,
       "locales": {
         "zh": {
-          "title": "Codex Accounts Manager 0.1.23 — 订阅到期日修复",
-          "summary": "修复个人工作区重复返回时无法更新订阅到期日的问题。",
-          "content": "当账号接口同时用账号 ID 和 default 返回同一个个人工作区时，刷新会继续查询订阅明细。升级后，请在受影响账号上点击「同步账号信息」，重新查询订阅到期日。"
+          "title": "Codex Accounts Manager 0.1.24 — 账号导入与配额刷新修复",
+          "summary": "修复导入当前账号时长时间等待、Personal 与 Business 工作区配额归属错误的问题。",
+          "content": "账号保存后即可在面板中查看，配额刷新可在后台继续。如果提示工作区不匹配，请在对应账号卡片上点击「重新授权」，并在浏览器中选择匹配的邮箱和工作区。"
         }
       }
     },
