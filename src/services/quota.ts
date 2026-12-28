@@ -26,7 +26,7 @@ import { isAvailableResetCredit } from "../domain/resetCredits";
 import { workspaceKind } from "./workspaceIdentity";
 import { shouldRetryWithoutWorkspace } from "./workspaceRetry";
 import { QUOTA_USAGE_URL, RESET_CREDITS_CONSUME_URL, RESET_CREDITS_URL } from "../infrastructure/config/apiEndpoints";
-import { extractClaims } from "../utils/jwt";
+import { extractStoredClaims } from "../utils/jwt";
 import { readUsageCredits } from "../utils/quotaCredits";
 import { logNetworkEvent } from "../utils/debug";
 import { fetchWithTimeout, isRetriableHttpStatus, isRetriableNetworkError, retryWithBackoff } from "../utils/network";
@@ -96,9 +96,9 @@ export async function refreshQuota(
   forceRefresh = false
 ): Promise<QuotaRefreshResult> {
   pruneQuotaCache();
-  let claims: ReturnType<typeof extractClaims> | undefined;
+  let claims: ReturnType<typeof extractStoredClaims> | undefined;
   try {
-    claims = extractClaims(tokens.idToken, tokens.accessToken);
+    claims = extractStoredClaims(tokens);
   } catch (error) {
     if (!account.accountId && !tokens.accountId) {
       throw error;

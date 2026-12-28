@@ -81,6 +81,7 @@ export type TranslationKey =
   // Messages
   | "message.addedAndRefreshed"
   | "message.importedAndRefreshed"
+  | "message.importedQuotaPending"
   | "message.switchedAndAskReload"
   | "message.alreadyActive"
   | "message.addedButQuotaFailed"

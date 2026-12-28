@@ -204,6 +204,12 @@ describe("device OAuth against the account repository", () => {
     expect(writeSecret).toHaveBeenCalledTimes(1);
   });
 
+  it("restricts only a targeted authorization to its requested workspace", () => {
+    expect(new URL(prepareOAuthLoginSession().authUrl).searchParams.has("allowed_workspace_id")).toBe(false);
+    const url = new URL(prepareOAuthLoginSession(undefined, "personal-id").authUrl);
+    expect(url.searchParams.get("allowed_workspace_id")).toBe("personal-id");
+  });
+
   it("reports callback refusal only after verifying the OAuth state", () => {
     const session = prepareOAuthLoginSession();
     const callback = new URL(session.redirectUri);

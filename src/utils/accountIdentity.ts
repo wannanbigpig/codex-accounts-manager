@@ -1,7 +1,7 @@
 import * as crypto from "crypto";
 import { readAuthFile } from "../codex";
-import { extractClaims } from "./jwt";
-import type { CodexAccountRecord, DecodedAuthClaims } from "../core/types";
+import { extractClaims, renewedWorkspaceClaims } from "./jwt";
+import type { CodexAccountRecord, CodexAuthFile, DecodedAuthClaims } from "../core/types";
 
 export function buildAccountStorageId(email: string, accountId?: string, organizationId?: string): string {
   const seed = [email.trim(), accountId?.trim(), organizationId?.trim()].filter(Boolean).join("|");
@@ -31,16 +31,20 @@ export function conflictsWithAccessTokenIdentity(claims: DecodedAuthClaims, acce
   );
 }
 
-export async function readCurrentAuthAccountStorageId(accounts: readonly CodexAccountRecord[] = []): Promise<string | undefined> {
-  const auth = await readAuthFile();
+export function accountIdFromAuth(auth: CodexAuthFile | undefined, accounts: readonly CodexAccountRecord[]): string | undefined {
   if (!auth?.tokens?.id_token || !auth.tokens.access_token) {
     return undefined;
   }
 
-  const claims = extractClaims(auth.tokens.id_token, auth.tokens.access_token);
+  const claims = renewedWorkspaceClaims(auth.tokens.id_token, auth.tokens.access_token) ??
+    extractClaims(auth.tokens.id_token, auth.tokens.access_token);
   if (!claims.email) {
     return undefined;
   }
 
   return resolveAccountStorageId({ ...claims, email: claims.email }, accounts);
+}
+
+export async function readCurrentAuthAccountStorageId(accounts: readonly CodexAccountRecord[] = []): Promise<string | undefined> {
+  return accountIdFromAuth(await readAuthFile(), accounts);
 }

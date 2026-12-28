@@ -6,6 +6,7 @@ import { getCodexHome } from "../../codex";
 import { getErrorMessage } from "../../core";
 import { CodexAccountRecord } from "../../core/types";
 import { AccountsRepository } from "../../storage";
+import { readCurrentAuthAccountStorageId } from "../../utils/accountIdentity";
 import { runWithConcurrencyLimit } from "../../utils/concurrency";
 import { getCurrentWindowRuntimeAccountId, needsWindowReloadForAccount } from "../../presentation/workbench/windowRuntimeAccount";
 import { AUTO_REFRESH_PLANS } from "../../domain/dashboard/types";
@@ -27,6 +28,65 @@ const REFRESH_ALL_SILENT_CONCURRENCY = 1;
 const REFRESH_ALL_MANUAL_CONCURRENCY = 2;
 const REFRESH_ALL_SILENT_DELAY_MS = 300;
 const REFRESH_ALL_MANUAL_DELAY_MS = 150;
+
+type ImportNotifications = {
+  success: (email: string) => string;
+  partial: (email: string, message: string) => string;
+};
+
+export async function importCurrentAccount(repo: AccountsRepository, view: RefreshView, copy: ImportNotifications): Promise<void> {
+  const account = await repo.importCurrentAuth();
+  view.markObservedAuthIdentity?.(account.id);
+  view.refresh();
+  // Only bound the foreground wait. The original quota request still owns the guarded write and final notification.
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      finishCurrentImport(repo, view, account, copy),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          void vscode.window.showInformationMessage(t()("message.importedQuotaPending", { email: account.email }));
+          resolve();
+        }, 15_000);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function finishCurrentImport(
+  repo: AccountsRepository, view: RefreshView, account: CodexAccountRecord, copy: ImportNotifications
+): Promise<void> {
+  let quotaError: string | undefined;
+  try {
+    const result = await refreshImportedAccountQuota(repo, account.id);
+    quotaError = result.error?.message;
+  } catch (error) {
+    // The import is already committed even if the account changes or quota persistence fails.
+    console.warn("[codexAccounts] post-import quota refresh failed", error instanceof Error ? error.name : "unknown");
+    quotaError = "Codex quota refresh failed";
+  } finally {
+    view.refresh();
+  }
+  if (quotaError) {
+    void vscode.window.showWarningMessage(copy.partial(account.email, quotaError));
+  } else {
+    void vscode.window.showInformationMessage(copy.success(account.email));
+  }
+  if (!needsWindowReloadForAccount(account.id)) {
+    return;
+  }
+  // A switch can finish in another window before the import's network calls return.
+  const accounts = await repo.listAccounts().catch(() => []);
+  const stillActive = accounts.some((item) => item.isActive && item.id === account.id) &&
+    await readCurrentAuthAccountStorageId(accounts).catch(() => undefined) === account.id;
+  if (stillActive) {
+    void promptWindowReloadForAccount(account).catch(() => {
+      console.warn("[codexAccounts] post-import reload prompt failed");
+    });
+  }
+}
 
 export class AccountsCommandService {
   constructor(
@@ -93,18 +153,10 @@ export class AccountsCommandService {
 
   async importCurrentAuth(): Promise<void> {
     const copy = getCommandCopy();
-    await this.withProgress(copy.progressImportCurrent, async () => {
-      const account = await this.repo.importCurrentAuth();
-      this.view.markObservedAuthIdentity?.(account.id);
-      const result = await refreshImportedAccountQuota(this.repo, account.id);
-      this.view.refresh();
-      await promptWindowReloadForAccount(account);
-      if (result.error) {
-        void vscode.window.showWarningMessage(copy.importedButQuotaFailed(account.email, result.error.message));
-      } else {
-        void vscode.window.showInformationMessage(copy.importedAndRefreshed(account.email));
-      }
-    });
+    await this.withProgress(copy.progressImportCurrent, () => importCurrentAccount(this.repo, this.view, {
+      success: copy.importedAndRefreshed,
+      partial: copy.importedButQuotaFailed
+    }));
   }
 
   async reauthorizeAccount(item?: CodexAccountRecord): Promise<void> {
@@ -117,7 +169,8 @@ export class AccountsCommandService {
     await this.withProgress(
       copy.progressAddAccount,
       async (_progress, cancellationToken) => {
-        const updated = await this.repo.reauthorizeAccount(account.id, () => loginWithOAuth(cancellationToken),
+        const workspaceId = account.quotaError?.code === "workspace_identity_mismatch" ? account.accountId : undefined;
+        const updated = await this.repo.reauthorizeAccount(account.id, () => loginWithOAuth(cancellationToken, workspaceId),
           () => checkOAuthCancellation(cancellationToken));
         if (!updated) {
           return;
@@ -189,12 +242,18 @@ export class AccountsCommandService {
     const saved = await this.repo.listAccounts();
     const plans = options?.silent && options.backgroundPlanTypes ? new Set(options.backgroundPlanTypes) : undefined;
     const current = getCurrentWindowRuntimeAccountId();
+    // A plan filter skips background requests without disqualifying otherwise healthy backups.
+    const skippedIds = new Set<string>();
     const accounts = plans ? saved.filter((account) => {
       const plan = resolveAccountPlanCategory(account);
       const key = AUTO_REFRESH_PLANS.find((item) => item === plan) ?? "other";
-      return account.isActive || account.id === current || plans.has(key);
+      if (account.isActive || account.id === current || plans.has(key)) {
+        return true;
+      }
+      skippedIds.add(account.id);
+      return false;
     }) : saved;
-    let success = 0;
+    const refreshedIds = new Set<string>();
     let failed = 0;
     const refreshAll = async (progress?: vscode.Progress<{ message?: string; increment?: number }>) => {
       let started = 0;
@@ -205,9 +264,12 @@ export class AccountsCommandService {
           started += 1;
           progress?.report({ message: copy.refreshingStep(started, accounts.length, account.email) });
           if (options?.silent) {
-            await refreshSingleQuotaSafely(this.repo, this.view, account.id, {
+            const refreshed = await refreshSingleQuotaSafely(this.repo, this.view, account.id, {
               forceRefresh: options.forceRefresh
             });
+            if (refreshed) {
+              refreshedIds.add(account.id);
+            }
             return;
           }
           try {
@@ -218,7 +280,7 @@ export class AccountsCommandService {
               warnQuota: false
             });
             if (refreshed) {
-              success += 1;
+              refreshedIds.add(account.id);
             } else {
               failed += 1;
             }
@@ -238,12 +300,12 @@ export class AccountsCommandService {
     }
 
     this.view.refresh();
-    const switched = await maybeAutoSwitchForActiveQuota(this.repo, this.view);
+    const switched = await maybeAutoSwitchForActiveQuota(this.repo, this.view, refreshedIds, skippedIds);
     if (!switched) {
-      await maybeWarnForActiveQuota(this.repo);
+      await maybeWarnForActiveQuota(this.repo, refreshedIds);
     }
     if (!options?.silent) {
-      const message = failed > 0 ? copy.refreshAllSummary(success, failed) : copy.refreshedCount(success);
+      const message = failed > 0 ? copy.refreshAllSummary(refreshedIds.size, failed) : copy.refreshedCount(refreshedIds.size);
       if (failed > 0) {
         void vscode.window.showWarningMessage(message);
       } else {

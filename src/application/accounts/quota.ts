@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { AccountError, createError, ErrorCode } from "../../core";
+import { AccountError, createError, ErrorCode, NetworkError } from "../../core";
 import { CodexAccountRecord, CodexTokens } from "../../core/types";
 import {
   getCodexAccountsConfiguration,
@@ -55,7 +55,19 @@ export async function refreshStoredAccountQuota(
   signal?: AbortSignal
 ): Promise<{ result: QuotaRefreshResult; updatedAccount: CodexAccountRecord; requestTokens: CodexTokens }> {
   let requestTokens = tokens;
-  let result = await refreshQuota(account, requestTokens, forceRefresh);
+  let result: QuotaRefreshResult;
+  try {
+    result = await refreshQuota(account, requestTokens, forceRefresh);
+  } catch (error) {
+    result = {
+      error: {
+        code: ErrorCode.QUOTA_FETCH_FAILED,
+        message: error instanceof NetworkError && error.code === ErrorCode.NETWORK_ERROR
+          ? error.message : "Codex quota request failed",
+        timestamp: Math.floor(Date.now() / 1000)
+      }
+    };
+  }
   if (result.error?.statusCode === 401 && tokens.refreshToken && !signal?.aborted) {
     await verifyQuotaWorkspace(repo, account);
     const refreshed = await repo.getFreshTokens(account.id, {
@@ -84,6 +96,15 @@ export async function refreshStoredAccountQuota(
     }
   }
 
+  return storeQuotaResult(repo, account, requestTokens, result);
+}
+
+async function storeQuotaResult(
+  repo: AccountsRepository,
+  account: CodexAccountRecord,
+  requestTokens: CodexTokens,
+  result: QuotaRefreshResult
+) {
   let superseded = false;
   const updatedAccount = await repo.updateQuota(
     account.id,
@@ -98,9 +119,50 @@ export async function refreshStoredAccountQuota(
     () => { superseded = true; }
   );
   if (superseded) {
-    result = { error: { code: "quota_refresh_superseded", message: "Codex quota refresh was superseded by newer credentials", timestamp: Math.floor(Date.now() / 1000) } };
+    result = { error: { code: "quota_refresh_superseded", message: "Codex quota refresh was superseded by a newer update", timestamp: Math.floor(Date.now() / 1000) } };
+  } else if (result.error?.code === "workspace_identity_mismatch") {
+    result = { ...result, error: { ...result.error, message: getDashboardCopy(getLanguage()).quotaWorkspaceMismatch } };
   }
   return { result, updatedAccount, requestTokens };
+}
+
+async function refreshAccountQuota(
+  repo: AccountsRepository,
+  account: CodexAccountRecord,
+  forceRefresh: boolean,
+  awaitSubscriptionRefresh = false
+) {
+  let failedTokens: CodexTokens | undefined;
+  let tokens: CodexTokens | undefined;
+  try {
+    tokens = await repo.getFreshTokens(account.id, {
+      onRenewalFailure: (snapshot) => { failedTokens = snapshot; }
+    });
+  } catch (error) {
+    if (!failedTokens) {
+      throw error;
+    }
+    // Never publish an OAuth response body or attribute a failed renewal to a newer login.
+    return storeQuotaResult(repo, account, failedTokens, {
+      error: {
+        code: ErrorCode.AUTH_REFRESH_FAILED,
+        message: "Codex token refresh failed",
+        timestamp: Math.floor(Date.now() / 1000)
+      }
+    });
+  }
+  if (!tokens) {
+    throw createError.accountNotFound(account.email);
+  }
+  const stored = await refreshStoredAccountQuota(repo, account, tokens, forceRefresh);
+  if (stored.result.error?.code !== ErrorCode.QUOTA_FETCH_FAILED) {
+    // 普通刷新在后台更新订阅，只有账号信息同步需要等订阅写入后再发布页面状态。
+    const subscription = repo.refreshSubscriptionState(account.id, forceRefresh).catch(() => undefined);
+    if (awaitSubscriptionRefresh) {
+      await subscription;
+    }
+  }
+  return stored;
 }
 
 function verifyQuotaRetryTokens(
@@ -175,20 +237,7 @@ export async function refreshSingleQuota(
     return false;
   }
 
-  const tokens = await repo.getFreshTokens(accountId);
-  if (!tokens) {
-    throw createError.accountNotFound(account.email);
-  }
-
-  const { result, updatedAccount, requestTokens } = await refreshStoredAccountQuota(repo, account, tokens, forceRefresh);
-  const subscriptionRefresh = repo.refreshSubscriptionState(accountId, forceRefresh).catch(() => undefined);
-  if (awaitSubscriptionRefresh) {
-    // 账号信息同步需要等订阅写入完成后再发布页面状态，避免继续展示旧套餐和旧到期时间。
-    await subscriptionRefresh;
-  } else {
-    // 普通配额刷新保持后台更新，避免订阅接口拖慢操作。
-    void subscriptionRefresh;
-  }
+  const { result, updatedAccount, requestTokens } = await refreshAccountQuota(repo, account, forceRefresh, awaitSubscriptionRefresh);
   // 后台异步拉取重置次数明细（含最新可用次数与最近到期时间），不阻塞配额刷新
   if (!result.error && updatedAccount.quotaSummary) {
     void syncResetCreditsSnapshot(repo, view, updatedAccount, result.updatedTokens ?? requestTokens);
@@ -199,12 +248,14 @@ export async function refreshSingleQuota(
   if (shouldRefreshView) {
     view.refresh();
   }
-  const switched = warnQuota && account.isActive ? await maybeAutoSwitchForActiveQuota(repo, view) : false;
-  if (warnQuota && !switched) {
+  const switched = warnQuota && !result.error && account.isActive ? await maybeAutoSwitchForActiveQuota(repo, view) : false;
+  if (warnQuota && !result.error && !switched) {
     await maybeWarnForAccount(repo, accountId);
   }
 
-  if (announce && !switched) {
+  const replacedBySuccess = result.error?.code === "quota_refresh_superseded" && !updatedAccount.quotaError &&
+    (updatedAccount.lastQuotaAt ?? 0) > (account.lastQuotaAt ?? 0);
+  if (announce && !switched && !replacedBySuccess) {
     const copy = getCommandCopy();
     const label = formatAccountToastLabel(account);
     if (result.error) {
@@ -228,21 +279,14 @@ export async function refreshImportedAccountQuota(
     throw createError.accountNotFound(accountId);
   }
 
-  const tokens = await repo.getFreshTokens(accountId);
-  if (!tokens) {
-    throw createError.accountNotFound(account.email);
-  }
-
-  const { result, updatedAccount, requestTokens } = await refreshStoredAccountQuota(repo, account, tokens, true);
-  // 后台异步刷新订阅到期时间
-  void repo.refreshSubscriptionState(accountId, true).catch(() => undefined);
+  const { result, updatedAccount, requestTokens } = await refreshAccountQuota(repo, account, true);
   if (!result.error && updatedAccount.quotaSummary) {
     void syncResetCreditsSnapshot(repo, undefined, updatedAccount, result.updatedTokens ?? requestTokens);
   }
   if (!result.error) {
     clearTokenAutomationError(accountId);
+    await maybeWarnForAccount(repo, accountId);
   }
-  await maybeWarnForAccount(repo, accountId);
   return result;
 }
 
@@ -266,9 +310,9 @@ export async function refreshSingleQuotaSafely(
   view: RefreshView,
   accountId: string,
   options: { forceRefresh?: boolean } = {}
-): Promise<void> {
+): Promise<boolean> {
   try {
-    await refreshSingleQuota(repo, view, accountId, {
+    return await refreshSingleQuota(repo, view, accountId, {
       announce: false,
       forceRefresh: options.forceRefresh ?? false,
       refreshView: false,
@@ -278,19 +322,22 @@ export async function refreshSingleQuotaSafely(
     const account = await repo.getAccount(accountId);
     const label = account ? formatAccountToastLabel(account) : accountId;
     console.warn(`[codexAccounts] auto refresh failed for ${label}:`, error);
+    return false;
   }
 }
 
-export async function maybeWarnForActiveQuota(repo: AccountsRepository): Promise<void> {
+export async function maybeWarnForActiveQuota(repo: AccountsRepository, refreshed?: ReadonlySet<string>): Promise<void> {
   const accounts = await repo.listAccounts();
   const active = accounts.find((account) => account.isActive);
-  if (!active) {
+  if (!active || (refreshed && !refreshed.has(active.id))) {
     return;
   }
   await maybeWarnForAccount(repo, active.id);
 }
 
-export async function maybeAutoSwitchForActiveQuota(repo: AccountsRepository, view: RefreshView): Promise<boolean> {
+export async function maybeAutoSwitchForActiveQuota(
+  repo: AccountsRepository, view: RefreshView, refreshed?: ReadonlySet<string>, skipped?: ReadonlySet<string>
+): Promise<boolean> {
   const config = getCodexAccountsConfiguration();
   if (!config.get<boolean>(AUTO_SWITCH_ENABLED, false)) {
     return false;
@@ -301,7 +348,7 @@ export async function maybeAutoSwitchForActiveQuota(repo: AccountsRepository, vi
   const hourlyQuotaControlEnabled = config.get<boolean>(HOURLY_QUOTA_CONTROL_ENABLED, false);
   const accounts = await repo.listAccounts();
   const active = accounts.find((account) => account.isActive);
-  if (!active?.quotaSummary || active.quotaError) {
+  if (!active?.quotaSummary || active.quotaError || (refreshed && !refreshed.has(active.id))) {
     return false;
   }
   if (isAutoSwitchLocked(active.id)) {
@@ -324,6 +371,7 @@ export async function maybeAutoSwitchForActiveQuota(repo: AccountsRepository, vi
     .filter(
       (account) =>
         !account.isActive &&
+        (!refreshed || refreshed.has(account.id) || skipped?.has(account.id)) &&
         !!account.quotaSummary &&
         !account.quotaError &&
         !hasExhaustedQuotaWindow(account, now) &&

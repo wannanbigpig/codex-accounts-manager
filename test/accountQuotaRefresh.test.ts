@@ -116,9 +116,10 @@ describe("refreshSingleQuota token automation state", () => {
     expect(refreshQuotaMock.mock.calls).toEqual(status === 429
       ? [[account, tokens, false]]
       : [[account, tokens, false], [account, refreshed, true]]);
+    const preflight = [account.id, { onRenewalFailure: expect.any(Function) }];
     expect(vi.mocked(repo.getFreshTokens).mock.calls).toEqual(status === 429
-      ? [[account.id]]
-      : [[account.id], [account.id, { force: true, expectedTokens: tokens, validateRefreshedTokens: expect.any(Function) }]]);
+      ? [preflight]
+      : [preflight, [account.id, { force: true, expectedTokens: tokens, validateRefreshedTokens: expect.any(Function) }]]);
     expect(repo.updateQuota).toHaveBeenCalledExactlyOnceWith(
       account.id,
       status === 200 ? freshQuota : undefined,
@@ -230,6 +231,58 @@ describe("refreshSingleQuota token automation state", () => {
     );
     expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(getCommandCopy().refreshAllSummary(0, 1));
     expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { silent: false, failed: ["active", "backup"], switchTo: undefined },
+    { silent: true, failed: ["active"], switchTo: undefined },
+    { silent: false, failed: ["backup"], switchTo: undefined },
+    { silent: true, failed: [], switchTo: "backup" },
+    { silent: false, failed: [], switchTo: "backup" }
+  ])("only auto-switches between successful refreshes in this batch: %j", async ({ silent, failed, switchTo }) => {
+    vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
+      get: (key: string, fallback: unknown) => key === "autoSwitchEnabled" ? true : fallback
+    } as never);
+    const saved = [
+      { ...account, id: "active", quotaSummary: createQuotaSummary({ hourly: 90, weekly: 5 }) },
+      { ...account, id: "backup", isActive: false, quotaSummary: createQuotaSummary({ hourly: 90, weekly: 85 }) }
+    ];
+    const repo = {
+      listAccounts: async () => saved,
+      getAccount: async (id: string) => saved.find((item) => item.id === id),
+      getFreshTokens: async () => tokens,
+      updateQuota: async (id: string) => saved.find((item) => item.id === id),
+      refreshSubscriptionState: async () => undefined,
+      switchAccount: vi.fn()
+    };
+    refreshQuotaMock.mockImplementation(async (item: CodexAccountRecord) => {
+      if (failed.includes(item.id)) {
+        throw new Error("offline");
+      }
+      return { quota: item.quotaSummary };
+    });
+    const service = new AccountsCommandService({} as vscode.ExtensionContext, repo as unknown as AccountsRepository, { refresh: vi.fn() });
+    await service.refreshAllQuotas({ silent, forceRefresh: true });
+    expect(repo.switchAccount.mock.calls).toEqual(switchTo ? [[switchTo]] : []);
+  });
+
+  it("keeps a healthy backup excluded by the scheduled plan filter eligible for automatic switching", async () => {
+    vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
+      get: (key: string, fallback: unknown) => key === "autoSwitchEnabled" ? true : fallback
+    } as never);
+    const saved = [
+      { ...account, id: "active", planType: "plus", quotaSummary: createQuotaSummary({ hourly: 90, weekly: 5 }) },
+      { ...account, id: "backup", planType: "free", isActive: false, quotaSummary: createQuotaSummary({ hourly: 90, weekly: 85 }) }
+    ];
+    const repo = {
+      listAccounts: async () => saved, getAccount: async () => saved[0], getFreshTokens: async () => tokens,
+      updateQuota: async () => saved[0], refreshSubscriptionState: async () => undefined, switchAccount: vi.fn()
+    };
+    refreshQuotaMock.mockResolvedValue({ quota: saved[0]!.quotaSummary });
+    const service = new AccountsCommandService({} as vscode.ExtensionContext, repo as unknown as AccountsRepository, { refresh() {} });
+    await service.refreshAllQuotas({ silent: true, backgroundPlanTypes: ["plus"] });
+    expect(refreshQuotaMock).toHaveBeenCalledOnce();
+    expect(repo.switchAccount).toHaveBeenCalledExactlyOnceWith("backup");
   });
 
   it("does not count a successful response discarded by the credential guard", async () => {

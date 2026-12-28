@@ -138,6 +138,18 @@ describe("account reauthorization", () => {
     expect(refreshQuota).toHaveBeenCalledWith(repo, former.id);
   });
 
+  it("targets the saved workspace when recovering from a quota identity mismatch", async () => {
+    const saved = await repo.upsertFromTokens(tokens("personal", "before"));
+    const failed = await repo.updateQuota(saved.id, undefined, {
+      code: "workspace_identity_mismatch", message: "mismatch", timestamp: 1
+    });
+    login.mockResolvedValue(tokens("personal", "after"));
+    await new AccountsCommandService(context, repo, { refresh: vi.fn() }).reauthorizeAccount(failed);
+    expect(login.mock.calls[0]?.[1]).toBe("personal");
+    expect(refreshQuota).toHaveBeenCalledWith(repo, saved.id);
+    expect(writeAuth).not.toHaveBeenCalled();
+  });
+
   it("updates auth.json and the observed identity if the reauthorized account is still active", async () => {
     const account = await repo.upsertFromTokens(tokens("active", "original"));
     const active = await repo.switchAccount(account.id);
@@ -150,6 +162,7 @@ describe("account reauthorization", () => {
     await command.reauthorizeAccount(active);
 
     expect(writeAuth).toHaveBeenCalledExactlyOnceWith(authorized);
+    expect(login.mock.calls[0]?.[1]).toBeUndefined();
     expect(view.markObservedAuthIdentity).toHaveBeenCalledExactlyOnceWith(account.id);
     expect(refreshQuota).toHaveBeenCalledWith(repo, account.id);
   });

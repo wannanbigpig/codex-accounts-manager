@@ -83,8 +83,8 @@ import {
   shouldAttemptSubscriptionRefresh,
   type SubscriptionStatusSnapshot
 } from "../services/subscription";
-import { conflictsWithAccessTokenIdentity, resolveAccountStorageId } from "../utils/accountIdentity";
-import { decodeJwtPayload, extractClaims, isTokenExpired } from "../utils/jwt";
+import { accountIdFromAuth, conflictsWithAccessTokenIdentity, resolveAccountStorageId } from "../utils/accountIdentity";
+import { decodeJwtPayload, extractClaims, extractStoredClaims, isTokenExpired, renewedWorkspaceClaims } from "../utils/jwt";
 import { getQuotaIssueKind } from "../utils/quotaIssue";
 import { normalizePlanType } from "../utils/quotaLabels";
 import { AccountError, StorageError, createError, ErrorCode } from "../core/errors";
@@ -319,19 +319,15 @@ export class AccountsRepository {
       });
     }
 
-    if (!auth.tokens?.id_token || !auth.tokens.access_token) {
+    const tokens = tokensFromAuth(auth);
+    if (!tokens) {
       throw new AccountError("Current auth.json does not include valid tokens", {
         code: ErrorCode.ACCOUNT_INVALID_DATA
       });
     }
 
     const restored = await this.upsertFromTokensInternal(
-      {
-        idToken: auth.tokens.id_token,
-        accessToken: auth.tokens.access_token,
-        refreshToken: auth.tokens.refresh_token,
-        accountId: auth.tokens.account_id
-      },
+      tokens,
       true,
       {
         restoreSource: "auth_json",
@@ -428,6 +424,8 @@ export class AccountsRepository {
       force?: boolean;
       expectedTokens?: CodexTokens;
       skewSeconds?: number;
+      /** Identify the exact credentials that failed renewal for guarded error reporting. */
+      onRenewalFailure?: (snapshot: CodexTokens) => void;
       /** Reject an incompatible OAuth result before it reaches any credential store. */
       validateRefreshedTokens?: (replacement: CodexTokens, previous: CodexTokens) => void;
     } = {}
@@ -441,7 +439,10 @@ export class AccountsRepository {
       if (!force && !needsRefresh(snapshot.accessToken, options.skewSeconds ?? TOKEN_REFRESH_SKEW_SECONDS)) {
         return snapshot;
       }
+      // Old imports may have copied this refresh token to the expired ID token's workspace.
+      assertRenewedWorkspace(snapshot, (await this.getAccount(accountId))?.accountId);
       if (!snapshot.refreshToken) {
+        options.onRenewalFailure?.(snapshot);
         throw new AccountError("Refresh token missing", { code: ErrorCode.AUTH_TOKEN_MISSING });
       }
       let refreshed: CodexTokens;
@@ -453,6 +454,7 @@ export class AccountsRepository {
         if (latest && !sameTokenSnapshot(snapshot, latest) && !needsRefresh(latest.accessToken)) {
           return latest;
         }
+        options.onRenewalFailure?.(snapshot);
         throw error;
       }
       assertHeld();
@@ -720,7 +722,7 @@ export class AccountsRepository {
       mirrorSourceId?: string;
     } = {}
   ): Promise<CodexAccountRecord | undefined> {
-    const claims = extractClaims(tokens.idToken, tokens.accessToken);
+    const claims = extractStoredClaims(tokens);
     if (!claims.email) {
       throw new AccountError("Unable to extract email from id_token", {
         code: ErrorCode.ACCOUNT_INVALID_DATA
@@ -733,15 +735,16 @@ export class AccountsRepository {
     const savedIndex = options.restoreSource ? await this.readIndexForRecovery() : await this.loadIndex();
     const id = resolveAccountStorageId(claimsWithEmail, savedIndex.accounts);
 
-    // 异步获取远程配置，不阻塞主要流程
+    const localImport = options.addedVia === "local" && options.activeAuth !== undefined;
+    const baseline = localImport ? await this.secretStore.getTokens(id) : undefined;
     let remoteProfile;
     try {
-      remoteProfile = await fetchRemoteAccountProfile(tokens);
+      remoteProfile = localImport ? await fetchCurrentImportProfile(tokens) : await fetchRemoteAccountProfile(tokens);
     } catch {
       remoteProfile = undefined;
     }
 
-    return this.secretStore.withTokenWrite(id, async (_previous, save) => {
+    return this.secretStore.withTokenWrite(id, async (previous, save) => {
       const index = options.restoreSource ? await this.readIndexForRecovery() : await this.readIndexForEdit();
       const existing = index.accounts.find((item) => item.id === id);
       let sharedEntry = options.sharedEntry;
@@ -755,7 +758,7 @@ export class AccountsRepository {
           return undefined;
         }
       }
-      const account = buildAccountRecordDraft({
+      let account = buildAccountRecordDraft({
         storageId: id,
         claims: claimsWithEmail,
         tokens,
@@ -767,9 +770,6 @@ export class AccountsRepository {
         now: Date.now()
       });
 
-      index.accounts = index.accounts.filter((item) => item.id !== id);
-      index.accounts.push(account);
-
       if (sharedEntry) {
         applySharedAccountEntry(account, sharedEntry);
       }
@@ -777,6 +777,8 @@ export class AccountsRepository {
       const storedTokens = { ...tokens, accountId: account.accountId ?? tokens.accountId };
       const saveCredentials = async () => {
         options.beforeSave?.();
+        index.accounts = index.accounts.filter((item) => item.id !== id);
+        index.accounts.push(account);
         await save(storedTokens);
         this.invalidateTokenCache();
         clearQuotaCacheForAccount(id);
@@ -786,10 +788,33 @@ export class AccountsRepository {
           ? this.persistRecoveredIndex(index, options.restoreSource, id)
           : this.writeIndex(index, id);
 
-      await saveCredentials();
+      if (!localImport) {
+        await saveCredentials();
+      }
       if (forceActive) {
-        await this.withAuthLock(async () => {
-          if (!options.activeAuth || isDeepStrictEqual(options.activeAuth, await readAuthFile())) {
+        await this.withAuthLock(async (assertHeld) => {
+          const current = options.activeAuth && await readAuthFile();
+          const unchanged = !options.activeAuth || isDeepStrictEqual(options.activeAuth, current);
+          if (localImport) {
+            // A renewal can commit while the profile is loading. Never roll it back or import a switched-out login.
+            const renewed = !unchanged && current && existing && previous &&
+              accountIdFromAuth(current, index.accounts) === id &&
+              sameTokenSnapshot(tokensFromAuth(current, previous.accountId), previous);
+            if (!unchanged && !renewed) {
+              throw new AccountError("Current auth.json changed during import. Please retry.", {
+                code: ErrorCode.ACCOUNT_INVALID_DATA
+              });
+            }
+            if (existing && (renewed || shouldKeepReauthorizedTokens(previous, baseline, storedTokens))) {
+              account = existing;
+              this.invalidateTokenCache();
+              clearQuotaCacheForAccount(id);
+            } else {
+              assertHeld();
+              await saveCredentials();
+            }
+          }
+          if (unchanged || localImport) {
             const previousActiveId = index.currentAccountId;
             markActive(index, id);
             reconcileStatusBarSelections(index, id, previousActiveId);
@@ -818,19 +843,15 @@ export class AccountsRepository {
       });
     }
 
-    if (!auth.tokens?.id_token || !auth.tokens.access_token) {
+    const tokens = tokensFromAuth(auth);
+    if (!tokens) {
       throw new AccountError("Current auth.json does not include valid tokens", {
         code: ErrorCode.ACCOUNT_INVALID_DATA
       });
     }
 
     return this.upsertFromTokensInternal(
-      {
-        idToken: auth.tokens.id_token,
-        accessToken: auth.tokens.access_token,
-        refreshToken: auth.tokens.refresh_token,
-        accountId: auth.tokens.account_id
-      },
+      tokens,
       true,
       {
         addedVia: "local",
@@ -948,6 +969,7 @@ export class AccountsRepository {
               code: ErrorCode.AUTH_TOKEN_MISSING
             });
           }
+          assertRenewedWorkspace(tokens, nextAccount.accountId);
           const effectiveTokens = { ...tokens, accountId: tokens.accountId ?? nextAccount.accountId };
           assertHeld();
           await writeAuthFile(effectiveTokens);
@@ -1060,7 +1082,7 @@ export class AccountsRepository {
     updatedPlanType?: string,
     updatedSubscriptionActiveUntil?: string,
     expectedTokens?: CodexTokens,
-    expectedWorkspace?: AccountWorkspace,
+    expectedWorkspace?: AccountWorkspace & Pick<CodexAccountRecord, "lastQuotaAt">,
     observedAt?: number,
     onSuperseded?: () => void
   ): Promise<CodexAccountRecord> {
@@ -1083,7 +1105,9 @@ export class AccountsRepository {
     }
     const now = Date.now();
     const storedTokens = updatedTokens ?? currentTokens;
-    const effectiveTokens = storedTokens && {
+    // A failed preflight or transport request only records a local error. It cannot confirm a workspace repair.
+    const interrupted = quotaError?.code === ErrorCode.AUTH_REFRESH_FAILED || quotaError?.code === ErrorCode.QUOTA_FETCH_FAILED;
+    const effectiveTokens = interrupted ? currentTokens : storedTokens && {
       ...storedTokens,
       accountId: existing.accountId ?? storedTokens.accountId
     };
@@ -1094,11 +1118,23 @@ export class AccountsRepository {
           throw createError.accountNotFound(accountId);
         }
         verifyWorkspace(account);
+        // The same credentials can be re-imported while an older request is still in flight.
+        if (quotaError && expectedWorkspace && (account.lastQuotaAt ?? 0) > (expectedWorkspace.lastQuotaAt ?? 0)) {
+          onSuperseded?.();
+          return account;
+        }
+        // Local failures cannot lift server restrictions or prove a workspace mismatch was repaired.
+        const previous = account.quotaError;
+        if (interrupted && (getQuotaIssueKind(previous) === "disabled" ||
+          (previous?.statusCode === 429 && (previous.retryAt ?? 0) > now) ||
+          previous?.code === "workspace_identity_mismatch")) {
+          return account;
+        }
         applyQuotaUpdate({ account, quotaSummary, quotaError, updatedPlanType, updatedSubscriptionActiveUntil, now });
         if (!quotaError && quotaSummary && account.quotaSummary && observedAt !== undefined) {
           recordQuotaHistory(account, account.quotaSummary, observedAt, effectiveTokens);
         }
-        if (effectiveTokens) {
+        if (effectiveTokens && !interrupted) {
           syncLoginAtFromTokens(account, effectiveTokens);
           await mirrorAideckCodexAccount(account, effectiveTokens);
         }
@@ -1134,6 +1170,9 @@ export class AccountsRepository {
       account = await commitQuota();
     }
 
+    if (interrupted) {
+      return account;
+    }
     const effectivePlanType = account.planType;
     if (storedTokens && shouldAttemptRemoteProfileRepair(account, effectivePlanType)) {
       // 后台异步拉取远程档案，不阻塞配额刷新
@@ -1178,19 +1217,12 @@ export class AccountsRepository {
     const auth = await readAuthFile();
     const derivedId = accountIdFromAuth(auth, (await this.loadIndex()).accounts);
     let hydratedAccountId: string | undefined;
-    if (auth?.tokens?.id_token && auth.tokens.access_token && derivedId) {
+    const nextTokens = auth && tokensFromAuth(auth);
+    if (nextTokens && derivedId) {
       const index = await this.readIndexForEdit();
       const account = index.accounts.find((item) => item.id === derivedId);
       if (account) {
-        const nextTokens: CodexTokens = {
-          idToken: auth.tokens.id_token,
-          accessToken: auth.tokens.access_token,
-          refreshToken: auth.tokens.refresh_token,
-          accountId:
-            auth.tokens.account_id ??
-            extractClaims(auth.tokens.id_token, auth.tokens.access_token).accountId ??
-            account.accountId
-        };
+        nextTokens.accountId ??= extractClaims(nextTokens.idToken, nextTokens.accessToken).accountId ?? account.accountId;
         const storedTokens = await this.secretStore.getTokens(derivedId);
         const hasNewerStoredTokens =
           storedTokens &&
@@ -1675,6 +1707,25 @@ export class AccountsRepository {
   }
 }
 
+// Profile enrichment is optional. Only the read can time out, never a credential or index write.
+async function fetchCurrentImportProfile(tokens: CodexTokens) {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      fetchRemoteAccountProfile(tokens, { signal: controller.signal }),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve(undefined);
+        }, 8_000);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function resolveAuthDirectory(directory: string): Promise<string> {
   try {
     return await fs.realpath(directory);
@@ -1688,6 +1739,15 @@ async function resolveAuthDirectory(directory: string): Promise<string> {
   }
 }
 
+function assertRenewedWorkspace(tokens: CodexTokens, accountId?: string): void {
+  const renewed = renewedWorkspaceClaims(tokens.idToken, tokens.accessToken);
+  if (accountId && renewed && renewed.accountId !== accountId) {
+    throw new AccountError("Credentials belong to another workspace. Reauthorize this workspace.", {
+      code: ErrorCode.ACCOUNT_INVALID_DATA
+    });
+  }
+}
+
 function tokensFromAuth(auth: CodexAuthFile, workspaceId?: string): CodexTokens | undefined {
   const tokens = auth.tokens;
   if (!tokens?.id_token || !tokens.access_token) {
@@ -1697,7 +1757,7 @@ function tokensFromAuth(auth: CodexAuthFile, workspaceId?: string): CodexTokens 
     idToken: tokens.id_token,
     accessToken: tokens.access_token,
     refreshToken: tokens.refresh_token,
-    accountId: tokens.account_id ?? workspaceId
+    accountId: renewedWorkspaceClaims(tokens.id_token, tokens.access_token)?.accountId ?? tokens.account_id ?? workspaceId
   };
 }
 
@@ -1716,11 +1776,6 @@ function isNewerAccessToken(candidate: string, current: string): boolean {
   } catch {
     return false;
   }
-}
-
-function accountIdFromAuth(auth: CodexAuthFile | undefined, accounts: readonly CodexAccountRecord[]): string | undefined {
-  const claims = auth?.tokens && extractClaims(auth.tokens.id_token, auth.tokens.access_token);
-  return claims?.email ? resolveAccountStorageId({ ...claims, email: claims.email }, accounts) : undefined;
 }
 
 function assertReauthorizationIdentity(
@@ -1932,7 +1987,7 @@ function safeExtractTokenClaims(tokens: Partial<CodexTokens> | undefined):
   }
 
   try {
-    const claims = extractClaims(tokens.idToken, tokens.accessToken);
+    const claims = extractStoredClaims({ ...tokens, idToken: tokens.idToken });
     return {
       email: normalizeEmailIdentity(claims.email),
       userId: claims.userId,

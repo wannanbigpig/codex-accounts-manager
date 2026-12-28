@@ -10,7 +10,7 @@
  */
 
 import { CodexTokens } from "../core/types";
-import { extractClaims } from "../utils/jwt";
+import { extractStoredClaims } from "../utils/jwt";
 import { shouldRetryWithoutWorkspace } from "./workspaceRetry";
 import { fetchWithTimeout, isRetriableHttpStatus, isRetriableNetworkError, retryWithBackoff } from "../utils/network";
 import { APIError } from "../core/errors";
@@ -62,9 +62,10 @@ export async function fetchRemoteAccountProfile(
     preferredAccountName?: string;
     preferredAccountStructure?: string;
     preferredOrganizationId?: string;
+    signal?: AbortSignal;
   } = {}
 ): Promise<RemoteAccountProfile | undefined> {
-  const claims = extractClaims(tokens.idToken, tokens.accessToken);
+  const claims = extractStoredClaims(tokens);
   const accountId = tokens.accountId ?? claims.accountId;
   const organizationId = claims.organizationId ?? options.preferredOrganizationId;
   pruneProfileCache();
@@ -80,7 +81,7 @@ export async function fetchRemoteAccountProfile(
     return cached.profile;
   }
 
-  const primary = await requestAccountProfile(ACCOUNT_CHECK_URL, tokens.accessToken, accountId);
+  const primary = await requestAccountProfile(ACCOUNT_CHECK_URL, tokens.accessToken, accountId, options.signal);
   const workspaceHints = {
     accountId,
     organizationId,
@@ -98,7 +99,7 @@ export async function fetchRemoteAccountProfile(
       accountId,
       reason: primary.ok ? "profile_not_matched" : `status_${primary.status}`
     });
-    const fallback = await requestAccountProfile(ACCOUNT_CHECK_URL, tokens.accessToken);
+    const fallback = await requestAccountProfile(ACCOUNT_CHECK_URL, tokens.accessToken, undefined, options.signal);
     if (fallback.ok) {
       const fallbackProfile = parseAccountProfile(fallback.payload, workspaceHints);
       if (fallbackProfile) {
@@ -128,7 +129,7 @@ export async function fetchRemoteAccountProfile(
   return profile;
 }
 
-async function requestAccountProfile(url: string, accessToken: string, accountId?: string): Promise<{
+async function requestAccountProfile(url: string, accessToken: string, accountId?: string, signal?: AbortSignal): Promise<{
   ok: boolean;
   status: number;
   raw: string;
@@ -136,6 +137,7 @@ async function requestAccountProfile(url: string, accessToken: string, accountId
 }> {
   return retryWithBackoff(
     async () => {
+      signal?.throwIfAborted();
       const headers = new Headers({
         Authorization: `Bearer ${accessToken}`,
         Accept: "application/json"
@@ -149,6 +151,7 @@ async function requestAccountProfile(url: string, accessToken: string, accountId
         url,
         {
           method: "GET",
+          signal,
           headers
         },
         8000,
@@ -156,6 +159,7 @@ async function requestAccountProfile(url: string, accessToken: string, accountId
       );
 
       const raw = await response.text();
+      signal?.throwIfAborted();
       logNetworkEvent("profile", {
         accountId,
         status: response.status,
@@ -172,7 +176,7 @@ async function requestAccountProfile(url: string, accessToken: string, accountId
       };
     },
     {
-      shouldRetryError: isRetriableNetworkError,
+      shouldRetryError: (error) => !signal?.aborted && isRetriableNetworkError(error),
       shouldRetryResult: (result) => !result.ok && isRetriableHttpStatus(result.status)
     }
   );

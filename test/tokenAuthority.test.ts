@@ -2,9 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
-import type * as vscode from "vscode";
+import * as vscode from "vscode";
 import type { CodexAuthFile, CodexTokens } from "../src/core/types";
-import { buildAccountStorageId } from "../src/utils/accountIdentity";
+import { buildAccountStorageId, readCurrentAuthAccountStorageId } from "../src/utils/accountIdentity";
 
 const fixtureHome = vi.hoisted(() => vi.fn<() => string | undefined>());
 vi.mock("os", async (importOriginal) => {
@@ -41,17 +41,23 @@ vi.mock("../src/storage/credentialLocks", async (original) => {
 });
 vi.mock("../src/auth/oauth", async (original) => ({
   ...(await original<typeof import("../src/auth/oauth")>()),
+  loginWithOAuth: vi.fn(),
   refreshTokens: refresh
 }));
+import { loginWithOAuth } from "../src/auth/oauth";
 vi.mock("../src/codex", async (original) => ({
   ...(await original<typeof import("../src/codex")>()),
   getAuthJsonPath: authPath,
   readAuthFile: readAuth,
   writeAuthFile: writeAuth
 }));
-vi.mock("../src/services/profile", () => ({ fetchRemoteAccountProfile: async () => undefined }));
+vi.mock("../src/services/profile", () => ({ fetchRemoteAccountProfile: vi.fn(async () => undefined) }));
+import { fetchRemoteAccountProfile } from "../src/services/profile";
+import { AccountsCommandService } from "../src/application/accounts/commandService";
+import { WorkbenchRefreshCoordinator } from "../src/presentation/workbench/refreshCoordinator";
+import { getCommandCopy, getLocalAccountCopy, t } from "../src/utils";
 import { AccountsRepository } from "../src/storage";
-import { getAideckCodexAccountFilePath, mirrorAideckCodexAccount } from "../src/storage/aideckCodexStorage";
+import { getAideckCodexAccountFilePath, mirrorAideckCodexAccount, readAideckCodexTokens } from "../src/storage/aideckCodexStorage";
 import { refreshSingleQuota } from "../src/application/accounts/quota";
 import { readQuotaHistory } from "../src/domain/quotaHistory";
 import { QUOTA_USAGE_URL, RESET_CREDITS_URL } from "../src/infrastructure/config/apiEndpoints";
@@ -214,6 +220,519 @@ afterEach(async () => {
   }
   await fs.rm(directory, { recursive: true, force: true });
 });
+describe("current auth import and quota", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function commands() {
+    const owner = repository();
+    vi.spyOn(owner, "refreshSubscriptionState").mockResolvedValue(undefined);
+    vi.spyOn(owner, "refreshResetCreditInventory").mockResolvedValue(undefined);
+    const view = { refresh: vi.fn(), markObservedAuthIdentity: vi.fn() };
+    const service = new AccountsCommandService(context, owner, view);
+    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 18000 } } }));
+    return { owner, view, service, request };
+  }
+
+  it("finishes a current import even if the optional profile request ignores cancellation", async () => {
+    const { owner, service, request } = commands();
+    mockPersistedAuth(tokens("local", false, "personal"));
+    const profile = defer<undefined>();
+    vi.mocked(fetchRemoteAccountProfile).mockReturnValueOnce(profile.promise);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const importing = service.importCurrentAuth();
+    await vi.waitFor(() => expect(fetchRemoteAccountProfile).toHaveBeenCalledOnce());
+    await vi.advanceTimersByTimeAsync(8_000);
+    try {
+      expect(vi.mocked(fetchRemoteAccountProfile).mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+      await importing;
+      expect((await owner.listAccounts()).find((item) => item.isActive)?.quotaSummary?.hourlyPercentage).toBe(80);
+    } finally {
+      profile.resolve(undefined);
+      await importing;
+    }
+  });
+
+  it("releases the current import while a slow quota request finishes in the background", async () => {
+    const credentials = tokens("local", false, "personal");
+    mockPersistedAuth(credentials);
+    const { owner, service, request } = commands();
+    const pending = defer<Response>();
+    request.mockReturnValueOnce(pending.promise);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const finished = vi.fn();
+    const importing = service.importCurrentAuth().then(finished);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+    await vi.advanceTimersByTimeAsync(15_000);
+    try {
+      expect(finished).toHaveBeenCalledOnce();
+      expect(vscode.window.showInformationMessage).toHaveBeenCalledExactlyOnceWith(
+        t()("message.importedQuotaPending", { email: "personal@example.test" })
+      );
+      expect((await owner.listAccounts()).find((item) => item.isActive)?.quotaSummary).toBeUndefined();
+      expect(vscode.window.showWarningMessage).not.toHaveBeenCalled();
+    } finally {
+      pending.resolve(Response.json({ account_id: credentials.accountId, plan_type: "plus",
+        rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 18000 } } }));
+      await importing;
+    }
+    await vi.waitFor(() => expect(vscode.window.showInformationMessage).toHaveBeenCalledWith(
+      getCommandCopy().importedAndRefreshed("personal@example.test")
+    ));
+    expect((await owner.listAccounts()).find((item) => item.isActive)?.quotaSummary?.hourlyPercentage).toBe(80);
+    expect(request).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])("does not keep import pending for a reload notification (first run: %s)", async (firstRun) => {
+    if (firstRun) {
+      await fs.writeFile(path.join(directory, "accounts-index.json"), JSON.stringify({ accounts: [] }));
+    }
+    mockPersistedAuth(tokens("local", false, "personal"));
+    const { owner, service, view, request } = commands();
+    request.mockResolvedValueOnce(Response.json({ account_id: "acct-business", plan_type: "business" }));
+    const choice = defer<string>();
+    const copy = getCommandCopy();
+    const local = getLocalAccountCopy();
+    const notify = vi.mocked(vscode.window.showInformationMessage);
+    if (firstRun) {
+      notify.mockResolvedValueOnce(local.action as never);
+    }
+    notify.mockReturnValueOnce(choice.promise as never);
+    const coordinator = new WorkbenchRefreshCoordinator(context, owner, {} as never);
+    const finished = vi.fn();
+    const importing = (firstRun ? coordinator.promptImportCurrentAccountIfNeeded(view) : service.importCurrentAuth()).then(finished);
+    try {
+      await vi.waitFor(() => expect(notify).toHaveBeenCalledWith(
+        copy.switchedAndAskReload("personal@example.test"), copy.reloadNow, copy.later
+      ));
+      expect(finished).toHaveBeenCalledOnce();
+      expect(vscode.window.showWarningMessage).toHaveBeenCalledOnce();
+    } finally {
+      choice.resolve(copy.reloadNow);
+      await importing;
+      coordinator.dispose();
+    }
+    await vi.waitFor(() => expect(vscode.commands.executeCommand).toHaveBeenCalledWith("workbench.action.reloadWindow"));
+  });
+
+  it.each([402, 429])("preserves HTTP %i through failed renewal and subsequent token recovery", async (statusCode) => {
+    const active = tokens("active");
+    mockPersistedAuth(active);
+    secrets.set("codex.account.fixture", JSON.stringify(active));
+    secrets.set("codex.account.backup", JSON.stringify(tokens("expired", true, "backup")));
+    const { owner, service, request } = commands();
+    vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
+      get: (key: string, fallback: unknown) => key === "autoSwitchEnabled" ? true : fallback
+    } as never);
+    const error = { statusCode, timestamp: 1, message: "blocked",
+      ...(statusCode === 429 ? { retryAt: Date.now() + 600_000 } : { code: "deactivated_workspace" }) };
+    await owner.updateQuota("backup", {
+      hourlyPercentage: 90, weeklyPercentage: 85, weeklyWindowPresent: true, weeklyWindowMinutes: 10080
+    }, error);
+    const backup = (await owner.getAccount("backup"))!;
+    refresh.mockRejectedValueOnce(new TypeError("fetch failed"));
+    expect(await service.refreshQuota(backup)).toBe(false);
+    refresh.mockResolvedValueOnce(tokens("renewed", false, "backup"));
+    await owner.getFreshTokens("backup");
+    if (statusCode === 429) {
+      expect(await service.refreshQuota(backup)).toBe(false);
+      expect(request).not.toHaveBeenCalled();
+    } else {
+      request.mockResolvedValueOnce(Response.json({
+        rate_limit: { primary_window: { used_percent: 95, limit_window_seconds: 604800 } }
+      }));
+      expect(await service.refreshQuota(await owner.getAccount("fixture"))).toBe(true);
+      expect(writeAuth).not.toHaveBeenCalled();
+    }
+    expect((await owner.getAccount("backup"))?.quotaError).toMatchObject(error);
+  });
+
+  it("discards a late failure after a successful reimport using identical credentials", async () => {
+    const credentials = tokens("local");
+    const saved = await seedAccountForTokens(credentials);
+    mockPersistedAuth(credentials);
+    const { owner, service, request } = commands();
+    const pending = defer<Response>();
+    request.mockReturnValueOnce(pending.promise);
+    const old = service.refreshQuota(saved);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+    await service.importCurrentAuth();
+    pending.reject(new Error("offline"));
+    expect(await old).toBe(false);
+    const latest = await owner.getAccount(saved.id);
+    expect(latest?.quotaSummary?.hourlyPercentage).toBe(80);
+    expect(latest?.quotaError).toBeUndefined();
+    expect(vscode.window.showWarningMessage).not.toHaveBeenCalled();
+  });
+
+  it("skips the import reload prompt if another account was activated while usage was pending", async () => {
+    const imported = tokens("local", false, "personal");
+    mockPersistedAuth(imported);
+    secrets.set("codex.account.backup", JSON.stringify(tokens("other", false, "backup")));
+    const { owner, service, request } = commands();
+    const pending = defer<Response>();
+    request.mockReturnValueOnce(pending.promise);
+    const importing = service.importCurrentAuth();
+    await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+    await owner.switchAccount("backup");
+    pending.reject(new Error("offline"));
+    await importing;
+    expect((await owner.getAccount("backup"))?.isActive).toBe(true);
+    expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("checks the live auth file before prompting to reload (still current: %s)", async (current) => {
+    const imported = tokens("local", false, "personal");
+    mockPersistedAuth(imported);
+    const { service, request } = commands();
+    request.mockImplementationOnce(async () => {
+      if (!current) {
+        mockPersistedAuth(tokens("external", false, "other"));
+      }
+      return Response.json({ rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 18000 } } });
+    });
+    await service.importCurrentAuth();
+    const copy = getCommandCopy();
+    const prompt = copy.switchedAndAskReload("personal@example.test");
+    expect(vi.mocked(vscode.window.showInformationMessage).mock.calls.some(([message]) => message === prompt)).toBe(current);
+  });
+
+  function workspaceToken(plan: string, issuedAt: number, user = "same-user") {
+    const payload = {
+      email: "same@example.test", iat: issuedAt, exp: issuedAt + 3600,
+      "https://api.openai.com/auth": {
+        chatgpt_user_id: user, chatgpt_account_id: "acct-" + plan, chatgpt_plan_type: plan
+      }
+    };
+    return `header.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.test`;
+  }
+
+  it.each([["plus", "team"], ["team", "plus"]])(
+    "imports a later %s access token independently of an expired %s identity, including after restart",
+    async (plan, stale) => {
+      const now = Math.floor(Date.now() / 1000);
+      const previous = workspaceToken(stale, now - 200);
+      const { owner, service, request } = commands();
+      const saved = await owner.upsertFromTokens({ idToken: previous, accessToken: previous, accountId: "acct-" + stale });
+      const oldSecret = secrets.get("codex.account." + saved.id);
+      const mixed = {
+        idToken: workspaceToken(stale, now - 7200), accessToken: workspaceToken(plan, now - 100),
+        accountId: "acct-" + stale, refreshToken: "rotated"
+      };
+      const disk = mockPersistedAuth(mixed);
+      const expected = "acct-" + plan;
+      const id = buildAccountStorageId("same@example.test", expected);
+      const usage = () => Response.json({
+        user_id: "same-user", account_id: expected, plan_type: plan,
+        rate_limit: { primary_window: { used_percent: 12, limit_window_seconds: 18000 } }
+      });
+      request.mockImplementation(async () => usage());
+      await owner.syncActiveAccountFromAuthFile();
+      expect(secrets.get("codex.account." + saved.id)).toEqual(oldSecret);
+      await service.importCurrentAuth();
+      const active = (await owner.listAccounts()).find(item => item.isActive)!;
+      expect(active).toMatchObject({ id, accountId: expected, planType: plan === "team" ? "business" : "plus" });
+      expect(active.quotaSummary?.hourlyPercentage).toBe(88);
+      expect(active.quotaError).toBeUndefined();
+      expect(fetchRemoteAccountProfile).toHaveBeenCalledWith(expect.objectContaining({ accountId: expected }), expect.anything());
+      expect(new Headers(request.mock.calls[0]?.[1]?.headers).get("ChatGPT-Account-Id")).toBe(expected);
+      expect(disk()).toEqual(authForTokens(mixed));
+      expect(writeAuth).not.toHaveBeenCalled();
+      expect(refresh).not.toHaveBeenCalled();
+      expect((await readAideckCodexTokens(id))?.accountId).toBe(expected);
+      const restarted = repository();
+      await restarted.init();
+      expect(await readCurrentAuthAccountStorageId(await restarted.listAccounts())).toBe(id);
+      expect((await restarted.getAccount(id))?.isActive).toBe(true);
+      expect((await restarted.getTokens(id))?.accountId).toBe(expected);
+      expect(secrets.get("codex.account." + saved.id)).toEqual(oldSecret);
+      expect(await service.refreshQuota(active)).toBe(true);
+      await owner.switchAccount(saved.id);
+      expect(disk().tokens?.access_token).toBe(previous);
+      await owner.switchAccount(id);
+      expect(disk().tokens?.account_id).toBe(expected);
+      expect(await readCurrentAuthAccountStorageId(await owner.listAccounts())).toBe(id);
+    }
+  );
+
+  it("still renews saved credentials when the old ID token cannot provide workspace evidence", async () => {
+    secrets.set("codex.account.fixture", JSON.stringify({ ...tokens("original", true), idToken: "unreadable" }));
+    const renewed = tokens("renewed");
+    refresh.mockResolvedValueOnce(renewed);
+    await expect(repository().getFreshTokens("fixture")).resolves.toEqual(renewed);
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it("does not switch back to or rotate a legacy Personal entry holding the Team grant", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const mixed = {
+      idToken: workspaceToken("plus", now - 7200), accessToken: workspaceToken("team", now - 100),
+      accountId: "acct-plus", refreshToken: "shared-grant"
+    };
+    const disk = mockPersistedAuth(mixed);
+    const { owner } = commands();
+    const legacy = await owner.upsertFromTokens(mixed);
+    const imported = await owner.importCurrentAuth();
+    expect(imported.id).not.toBe(legacy.id);
+    await expect(owner.switchAccount(legacy.id)).rejects.toThrow(/workspace/i);
+    await expect(owner.getFreshTokens(legacy.id, { force: true })).rejects.toThrow(/workspace/i);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(writeAuth).not.toHaveBeenCalled();
+    expect(disk()).toEqual(authForTokens(mixed));
+    expect((await owner.getAccount(imported.id))?.isActive).toBe(true);
+  });
+
+  it("recovers a legacy Personal card without replacing the current Business login", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const mixed = {
+      idToken: workspaceToken("plus", now - 7200), accessToken: workspaceToken("team", now - 100),
+      accountId: "acct-plus"
+    };
+    const disk = mockPersistedAuth(mixed);
+    const { owner, service, request } = commands();
+    const legacy = await owner.upsertFromTokens(mixed);
+    const business = await owner.importCurrentAuth();
+    const failed = { ...legacy, quotaError: { code: "workspace_identity_mismatch", message: "mismatch", timestamp: now } };
+    const team = mixed.accessToken;
+    vi.mocked(loginWithOAuth).mockResolvedValueOnce({ idToken: team, accessToken: team });
+    await expect(service.reauthorizeAccount(failed)).rejects.toThrow(/different Codex user or workspace/);
+    expect(request).not.toHaveBeenCalled();
+    const plus = workspaceToken("plus", now);
+    vi.mocked(loginWithOAuth).mockResolvedValueOnce({ idToken: plus, accessToken: plus });
+    request.mockResolvedValueOnce(Response.json({
+      account_id: "acct-plus", plan_type: "plus", user_id: "same-user",
+      rate_limit: { primary_window: { used_percent: 17, limit_window_seconds: 18000 } }
+    }));
+    await service.reauthorizeAccount(failed);
+    await owner.syncActiveAccountFromAuthFile();
+    expect((await owner.getAccount(legacy.id))?.quotaSummary?.hourlyPercentage).toBe(83);
+    expect((await owner.getTokens(legacy.id))?.accessToken).toBe(plus);
+    expect((await owner.getAccount(business.id))?.isActive).toBe(true);
+    expect((await owner.getTokens(business.id))?.accessToken).toBe(team);
+    expect(writeAuth).not.toHaveBeenCalled();
+    expect(disk()).toEqual(authForTokens(mixed));
+  });
+
+  it.each(["another-user", "overlapping-grants"])("does not infer a new workspace for %s", async (reason) => {
+    const now = Math.floor(Date.now() / 1000);
+    mockPersistedAuth({
+      idToken: workspaceToken("plus", now - (reason === "another-user" ? 7200 : 1800)),
+      accessToken: workspaceToken("team", now - 100, reason === "another-user" ? "other" : "same-user"),
+      accountId: "acct-plus"
+    });
+    expect(await readCurrentAuthAccountStorageId()).toBe(buildAccountStorageId("same@example.test", "acct-plus"));
+  });
+
+  it("keeps Team usage out of a Personal import and accepts verified Plus usage on recovery", async () => {
+    const personal = tokens("personal", false, "personal");
+    mockPersistedAuth({ ...personal, accessToken: tokens("team", false, "team").accessToken });
+    const { owner, service, request } = commands();
+    vi.mocked(fetchRemoteAccountProfile).mockResolvedValueOnce({
+      accountId: personal.accountId, accountStructure: "personal", planType: "plus"
+    });
+    const rate_limit = { primary_window: { used_percent: 20, limit_window_seconds: 18000 } };
+    request.mockResolvedValueOnce(Response.json({ account_id: "acct-team", plan_type: "self_serve_business_prolite", rate_limit }));
+    await service.importCurrentAuth();
+    const saved = (await owner.listAccounts()).find((item) => item.isActive)!;
+    expect(saved.quotaError?.code).toBe("workspace_identity_mismatch");
+    expect(saved.quotaSummary).toBeUndefined();
+    expect(new Headers(request.mock.calls[0]?.[1]?.headers).get("ChatGPT-Account-Id")).toBe(personal.accountId);
+    expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(expect.stringMatching(/reauthorize|重新授[权權]/i));
+    vi.mocked(loginWithOAuth).mockResolvedValueOnce(personal);
+    request.mockResolvedValueOnce(Response.json({ account_id: personal.accountId, plan_type: "plus", rate_limit }));
+    await service.reauthorizeAccount(saved);
+    expect(vi.mocked(loginWithOAuth).mock.calls[0]?.[1]).toBe(personal.accountId);
+    expect(writeAuth).toHaveBeenCalledExactlyOnceWith(personal);
+    const latest = await owner.getAccount(saved.id);
+    expect(latest?.quotaError).toBeUndefined();
+    expect(latest?.quotaSummary?.hourlyPercentage).toBe(80);
+    expect(new Headers(request.mock.calls[1]?.[1]?.headers).get("Authorization")).toBe(`Bearer ${personal.accessToken}`);
+    request.mockResolvedValueOnce(Response.json({ account_id: personal.accountId, plan_type: "plus", rate_limit }));
+    expect(await service.refreshQuota(saved)).toBe(true);
+  });
+
+  it("uses the renewal committed by another window during the profile lookup", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const old = tokens("old", false, "fixture", now - 300);
+    const fresh = tokens("new", false, "fixture", now);
+    const account = await seedAccountForTokens(old);
+    const disk = mockPersistedAuth(old);
+    const { owner, service, request } = commands();
+    vi.mocked(fetchRemoteAccountProfile).mockImplementationOnce(async () => {
+      refresh.mockResolvedValueOnce(fresh);
+      await repository().getFreshTokens(account.id, { force: true });
+      return undefined;
+    });
+
+    await service.importCurrentAuth();
+    expect(disk().tokens?.access_token).toBe(fresh.accessToken);
+    expect(await owner.getTokens(account.id, { bypassCache: true, syncExternal: false })).toEqual(fresh);
+    expect(new Headers(request.mock.calls[0]?.[1]?.headers).get("Authorization")).toBe(`Bearer ${fresh.accessToken}`);
+    expect((await owner.getAccount(account.id))?.quotaSummary?.hourlyPercentage).toBe(80);
+  });
+
+  it("does not save or mark an obsolete login when the user switches during import", async () => {
+    const { owner, service, view, request } = commands();
+    const original = tokens("original", false, "other");
+    mockPersistedAuth(original);
+    vi.mocked(fetchRemoteAccountProfile).mockImplementationOnce(async () => {
+      mockPersistedAuth(tokens("switched", false, "backup"));
+      return undefined;
+    });
+    await expect(service.importCurrentAuth()).rejects.toThrow(/auth.json/);
+    expect(await owner.getTokens(buildAccountStorageId("other@example.test", original.accountId),
+      { syncExternal: false })).toBeUndefined();
+    expect(view.markObservedAuthIdentity).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    expect(writeAuth).not.toHaveBeenCalled();
+  });
+
+  it("keeps a newer saved login when auth.json is older, and accepts a subsequent newer login", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const saved = tokens("saved", false, "fixture", now - 30);
+    const account = await seedAccountForTokens(saved);
+    const owner = repository();
+    mockPersistedAuth(tokens("old", false, "fixture", now - 60));
+    await owner.importCurrentAuth();
+    expect(await owner.getTokens(account.id, { bypassCache: true })).toEqual(saved);
+    const next = tokens("next", false, "fixture", now);
+    mockPersistedAuth(next);
+    await owner.importCurrentAuth();
+    expect(await owner.getTokens(account.id, { bypassCache: true })).toEqual(next);
+    expect(writeAuth).not.toHaveBeenCalled();
+  });
+
+  it.each(["plus", "business"])("imports and refreshes %s with an organization ID and no profile structure", async (plan) => {
+    const base = tokens(plan, false, plan);
+    const payload = JSON.parse(Buffer.from(base.idToken.split(".")[1]!, "base64url").toString());
+    const org = `org_${plan}`;
+    Object.assign(payload["https://api.openai.com/auth"], { organization_id: org, chatgpt_plan_type: plan });
+    const jwt = `header.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.fixture`;
+    mockPersistedAuth({ ...base, idToken: jwt, accessToken: jwt });
+    const { owner, service, request } = commands();
+    request.mockImplementation(async () => Response.json({
+      account_id: base.accountId, organization_id: org, plan_type: plan,
+      rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 18000 } }
+    }));
+    await service.importCurrentAuth();
+    const account = (await owner.listAccounts()).find((item) => item.isActive)!;
+    expect(account.quotaSummary?.hourlyPercentage).toBe(80);
+    expect(account.organizationId).toBe(org);
+    expect(await service.refreshQuota(account)).toBe(true);
+    expect(request).toHaveBeenCalledTimes(2);
+    request.mockResolvedValueOnce(Response.json({
+      organization_id: "other", plan_type: plan,
+      rate_limit: { primary_window: { used_percent: 10, limit_window_seconds: 18000 } }
+    }));
+    expect(await service.refreshQuota(account)).toBe(false);
+    expect((await owner.getAccount(account.id))?.quotaError?.code).toBe("workspace_identity_mismatch");
+  });
+
+  it("publishes an imported account and reports partial success when renewal fails", async () => {
+    mockPersistedAuth(tokens("expired", true, "expired"));
+    const { owner, view, service, request } = commands();
+    refresh.mockRejectedValueOnce(new Error("private OAuth response"));
+    await service.importCurrentAuth();
+    const saved = (await owner.listAccounts()).find((item) => item.isActive)!;
+    expect(saved.email).toBe("expired@example.test");
+    expect(saved.quotaError?.code).toBe("AUTH_REFRESH_FAILED");
+    expect(saved.quotaError?.message).not.toContain("private OAuth response");
+    expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(
+      getCommandCopy().importedButQuotaFailed(saved.email, saved.quotaError!.message)
+    );
+    expect(view.refresh).toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    expect(owner.refreshSubscriptionState).not.toHaveBeenCalled();
+    expect(fetchRemoteAccountProfile).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps first-run binding successful and reports a quota request error separately", async () => {
+    await fs.writeFile(path.join(directory, "accounts-index.json"), JSON.stringify({ accounts: [] }));
+    mockPersistedAuth(tokens("local", false, "first"));
+    const { owner, view, request } = commands();
+    const copy = getLocalAccountCopy();
+    vi.mocked(vscode.window.showInformationMessage).mockResolvedValueOnce(copy.action as never);
+    request.mockRejectedValueOnce(new Error("offline"));
+    const coordinator = new WorkbenchRefreshCoordinator(context, owner, {} as never);
+    await coordinator.promptImportCurrentAccountIfNeeded(view);
+    const [saved] = await owner.listAccounts();
+    expect(saved?.isActive).toBe(true);
+    expect(saved?.quotaError?.code).toBe("QUOTA_FETCH_FAILED");
+    expect(view.markObservedAuthIdentity).toHaveBeenCalledWith(saved!.id);
+    expect(view.refresh).toHaveBeenCalled();
+    expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(copy.partial(saved!.email, saved!.quotaError!.message));
+    expect(vscode.window.showErrorMessage).not.toHaveBeenCalled();
+    coordinator.dispose();
+  });
+
+  it("keeps manual switching and single-account threshold switching after a quota failure", async () => {
+    const active = tokens("active");
+    const backup = tokens("backup", false, "backup");
+    secrets.set("codex.account.fixture", JSON.stringify(active));
+    secrets.set("codex.account.backup", JSON.stringify(backup));
+    const disk = mockPersistedAuth(active);
+    const { owner, service, request } = commands();
+    vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
+      get: (key: string, fallback: unknown) => key === "autoSwitchEnabled" ? true : fallback
+    } as never);
+    const saved = (await owner.getAccount("fixture"))!;
+    await owner.updateQuota("backup", {
+      hourlyPercentage: 90, weeklyPercentage: 85, weeklyWindowPresent: true, weeklyWindowMinutes: 10080
+    });
+    request.mockRejectedValueOnce(new Error("offline"));
+    expect(await service.refreshQuota(saved)).toBe(false);
+    expect(writeAuth).not.toHaveBeenCalled();
+    request.mockResolvedValueOnce(Response.json({
+      rate_limit: { primary_window: { used_percent: 95, limit_window_seconds: 604800 } }
+    }));
+    expect(await service.refreshQuota(saved)).toBe(true);
+    expect(disk().tokens?.access_token).toBe(backup.accessToken);
+    await service.switchAccount(await owner.getAccount("fixture"));
+    expect(disk().tokens?.access_token).toBe(active.accessToken);
+    expect(writeAuth).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not rewrite a historical workspace hint or auth.json when the quota request throws", async () => {
+    const original = tokens("historical", false, "legacy");
+    secrets.set("codex.account.fixture", JSON.stringify(original));
+    mockPersistedAuth(original);
+    const { owner, service, request } = commands();
+    request.mockRejectedValueOnce(new Error("offline"));
+    expect(await service.refreshQuota(await owner.getAccount("fixture"))).toBe(false);
+    expect((await owner.getAccount("fixture"))?.quotaError?.code).toBe("QUOTA_FETCH_FAILED");
+    expect(writeAuth).not.toHaveBeenCalled();
+    expect(JSON.parse(secrets.get("codex.account.fixture")!)).toEqual(original);
+  });
+
+  it("publishes the import before quota completes, retains the last snapshot on failure and recovers", async () => {
+    mockPersistedAuth(tokens("valid", false, "network"));
+    const { owner, view, service, request } = commands();
+    const pending = defer<Response>();
+    request.mockReturnValueOnce(pending.promise);
+    const importing = service.importCurrentAuth();
+    await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+    const published = view.refresh.mock.calls.length;
+    pending.resolve(Response.json({ rate_limit: { primary_window: { used_percent: 50, limit_window_seconds: 18000 } } }));
+    await importing;
+    const saved = (await owner.listAccounts()).find((item) => item.isActive)!;
+    expect(published).toBeGreaterThan(0);
+    expect(saved.quotaSummary?.hourlyPercentage).toBe(50);
+    request.mockRejectedValueOnce(new Error("offline"));
+    expect(await service.refreshQuota(saved)).toBe(false);
+    const failed = await owner.getAccount(saved.id);
+    expect(failed?.quotaError).toBeDefined();
+    expect(failed?.quotaSummary).toEqual(saved.quotaSummary);
+    expect(failed?.lastQuotaAt).toBe(saved.lastQuotaAt);
+    expect(await service.refreshQuota(saved)).toBe(true);
+    expect((await owner.getAccount(saved.id))?.quotaError).toBeUndefined();
+    expect((await owner.getAccount(saved.id))?.quotaSummary?.hourlyPercentage).toBe(80);
+  });
+});
+
 describe("token authority", () => {
   it("reports an empty quota refresh as failed and retains the last valid stored snapshot", async () => {
     secrets.set("codex.account.fixture", JSON.stringify(tokens("quota-validation")));

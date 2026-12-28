@@ -123,6 +123,7 @@ function mapAccount(
   const health = viewState?.health ?? resolveAccountHealth(account, viewState?.tokens, getTokenAutomationSnapshot());
   const dismissedHealth = viewState?.dismissedHealth ?? isHealthDismissed(account, health);
   const automationState = viewState?.automationState;
+  const quotaWorkspaceMismatch = account.quotaError?.code === "workspace_identity_mismatch";
   const subscription = resolveSubscriptionDisplay(account, viewState?.tokens, copy, lang);
   const resetCreditsAvailable = account.quotaSummary?.resetCreditsAvailable ?? account.resetCreditInventory?.snapshot?.availableCount;
   const resetCreditsNextExpiresAt = account.quotaSummary?.resetCreditsNextExpiresAt ?? account.resetCreditInventory?.snapshot?.nextExpiresAt;
@@ -174,7 +175,7 @@ function mapAccount(
     hasQuota402: hasQuota402(account),
     healthKind: health.kind,
     healthLabel: formatHealthLabel(health.kind, copy),
-    healthMessage: health.message,
+    healthMessage: quotaWorkspaceMismatch ? copy.quotaWorkspaceMismatch : health.message,
     healthIssueKey: health.issueKey,
     dismissedHealth,
     lastTokenCheckAt: automationState?.lastCheckAt,
@@ -182,6 +183,7 @@ function mapAccount(
     lastTokenRefreshError: automationState?.lastError,
     lastQuotaAt: account.lastQuotaAt,
     quotaRefreshFailed: Boolean(account.quotaError),
+    quotaWorkspaceMismatch,
     quotaHttpStatus: account.quotaError?.statusCode,
     quotaRetryAt: account.quotaError?.statusCode === 429 && Number.isFinite(account.quotaError.retryAt)
       ? account.quotaError.retryAt : undefined,

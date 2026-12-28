@@ -50,6 +50,7 @@ const en: MessageDictionary = {
   "action.refreshAll.progress": "Refreshing all quotas",
   "message.addedAndRefreshed": "Added Codex account {email} and refreshed quota",
   "message.importedAndRefreshed": "Imported current auth.json as {email} and refreshed quota",
+  "message.importedQuotaPending": "Imported {email}. Quota refresh is continuing in the background.",
   "message.switchedAndAskReload":
     "Active Codex account switched to {email}. Reload VS Code now to sync the built-in Codex panel?",
   "message.alreadyActive": "{label} is already the active account",
@@ -193,6 +194,7 @@ export const messageResources = defineLocaleResources(en, {
     "action.refreshAll.progress": "刷新所有配额",
     "message.addedAndRefreshed": "已添加 Codex 账号 {email}，并已刷新配额",
     "message.importedAndRefreshed": "已导入当前 auth.json 为 {email}，并已刷新配额",
+    "message.importedQuotaPending": "已导入 {email}，配额仍在后台刷新。",
     "message.switchedAndAskReload": "已切换当前 Codex 账号到 {email}。是否立即重载 VS Code 以同步内置 Codex 面板？",
     "message.alreadyActive": "{label} 已是当前激活账号",
     "message.addedButQuotaFailed": "已添加 Codex 账号 {email}，但刷新配额失败：{message}",
@@ -373,6 +375,7 @@ export const messageResources = defineLocaleResources(en, {
     "action.refreshAll.progress": "刷新所有配额",
     "message.addedAndRefreshed": "已添加 Codex 账号 {email}，并已刷新配额",
     "message.importedAndRefreshed": "已导入当前 auth.json 为 {email}，并已刷新配额",
+    "message.importedQuotaPending": "已匯入 {email}，配額仍在背景重新整理。",
     "message.switchedAndAskReload": "已切换当前 Codex 账号到 {email}。是否立即重载 VS Code 以同步内置 Codex 面板？",
     "message.alreadyActive": "{label} 已是当前激活账号",
     "message.addedButQuotaFailed": "已添加 Codex 账号 {email}，但刷新配额失败：{message}",

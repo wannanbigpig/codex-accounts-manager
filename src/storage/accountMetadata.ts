@@ -1,4 +1,5 @@
 import type { CodexAccountRecord, CodexTokens, DecodedAuthClaims } from "../core/types";
+import { workspaceKind } from "../services/workspaceIdentity";
 import { normalizePlanType } from "../utils/quotaLabels";
 
 export type RemoteAccountProfileLike = {
@@ -189,6 +190,12 @@ export function buildAccountRecordDraft(params: {
     ? params.existing
     : undefined;
   const expirySource = priorSubscription?.subscriptionExpirySource;
+  const planType = normalizePlanType((expirySource ? priorSubscription?.planType : undefined) ??
+    profile?.planType ?? params.claims.planType ?? params.existing?.planType);
+  // Older local imports inferred "organization" from the ID alone. Re-evaluate only the same failed personal workspace.
+  const retryPersonalImport = params.addedVia === "local" && priorSubscription?.accountStructure === "organization" &&
+    priorSubscription.quotaError?.code === "workspace_identity_mismatch" && params.claims.organizationId &&
+    workspaceKind(undefined, priorSubscription.planType) === "personal" && workspaceKind(undefined, planType) === "personal";
   const claimsWorkspaceTitle = pickWorkspaceLikeTitle(
     params.claims.organizations?.map((item) => item.title),
     params.claims.planType
@@ -204,7 +211,7 @@ export function buildAccountRecordDraft(params: {
     email: params.claims.email,
     userId,
     authProvider: params.claims.authProvider,
-    planType: normalizePlanType((expirySource ? priorSubscription?.planType : undefined) ?? profile?.planType ?? params.claims.planType ?? params.existing?.planType),
+    planType,
     subscriptionActiveUntil: expirySource
       ? priorSubscription?.subscriptionActiveUntil
       : profile?.subscriptionActiveUntil ?? params.claims.subscriptionActiveUntil ?? priorSubscription?.subscriptionActiveUntil,
@@ -219,8 +226,8 @@ export function buildAccountRecordDraft(params: {
     addedVia: params.existing?.addedVia ?? params.addedVia,
     accountStructure: resolveAccountStructure(
       profile?.accountStructure,
-      params.existing?.accountStructure,
-      params.claims.planType,
+      retryPersonalImport ? undefined : params.existing?.accountStructure,
+      planType,
       params.claims.organizationId
     ),
     isActive: params.forceActive,
@@ -301,6 +308,10 @@ function normalizeAccountTagsForAccount(account?: CodexAccountRecord): string[] 
 }
 
 function inferAccountStructure(planType?: string, organizationId?: string): string | undefined {
+  // Personal plans may also carry an organization ID.
+  if (workspaceKind(undefined, planType) === "personal") {
+    return "personal";
+  }
   if (organizationId) {
     return "organization";
   }

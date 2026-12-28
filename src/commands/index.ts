@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import { AccountsCommandService } from "../application/accounts/commandService";
+export { importCurrentAccount } from "../application/accounts/commandService";
 export { refreshImportedAccountQuota } from "../application/accounts/quota";
 import { CodexAccountRecord } from "../core/types";
 import { AccountsRepository } from "../storage";

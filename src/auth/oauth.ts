@@ -47,8 +47,8 @@ export interface PreparedOAuthLoginSession {
   authUrl: string;
 }
 
-export async function loginWithOAuth(cancellationToken?: vscode.CancellationToken): Promise<CodexTokens> {
-  const prepared = prepareOAuthLoginSession();
+export async function loginWithOAuth(cancellationToken?: vscode.CancellationToken, workspaceId?: string): Promise<CodexTokens> {
+  const prepared = prepareOAuthLoginSession(CALLBACK_PORT, workspaceId);
   return runPreparedOAuthLoginSession(prepared, cancellationToken);
 }
 
@@ -140,7 +140,7 @@ export function needsTokenRefresh(
   return isTokenExpired(tokens.accessToken, skewSeconds) || isTokenExpired(tokens.idToken, skewSeconds);
 }
 
-export function prepareOAuthLoginSession(port = CALLBACK_PORT): PreparedOAuthLoginSession {
+export function prepareOAuthLoginSession(port = CALLBACK_PORT, workspaceId?: string): PreparedOAuthLoginSession {
   const verifier = randomBase64Url();
   const challenge = sha256Base64Url(verifier);
   const state = randomBase64Url();
@@ -152,7 +152,8 @@ export function prepareOAuthLoginSession(port = CALLBACK_PORT): PreparedOAuthLog
     `&code_challenge=${encodeURIComponent(challenge)}` +
     `&code_challenge_method=S256&id_token_add_organizations=true` +
     `&codex_cli_simplified_flow=true&state=${encodeURIComponent(state)}` +
-    `&originator=${encodeURIComponent(ORIGINATOR)}`;
+    `&originator=${encodeURIComponent(ORIGINATOR)}` +
+    (workspaceId ? `&allowed_workspace_id=${encodeURIComponent(workspaceId)}` : "");
 
   return {
     state,

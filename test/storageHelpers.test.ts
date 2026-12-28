@@ -317,6 +317,23 @@ describe("sharedAccounts helpers", () => {
 });
 
 describe("accountMetadata helpers", () => {
+  it.each([
+    { remote: undefined, expected: "personal" },
+    { remote: "organization", expected: "organization" }
+  ])("repairs a misclassified local Plus account on reimport, respecting explicit structure $remote", ({ remote, expected }) => {
+    const claims = { email: "owner@example.test", planType: "plus", accountId: "acct1", organizationId: "org1" };
+    const existing: CodexAccountRecord = {
+      ...claims, id: "local", isActive: true, createdAt: 1, updatedAt: 1, addedVia: "local",
+      accountStructure: "organization", quotaError: { code: "workspace_identity_mismatch", message: "mismatch", timestamp: 1 }
+    };
+    const draft = buildAccountRecordDraft({
+      storageId: existing.id, claims, tokens: { accountId: claims.accountId }, existing, existingAccounts: [existing],
+      remoteProfile: { ...claims, accountStructure: remote }, addedVia: "local", forceActive: true, now: 2
+    });
+    expect(draft.accountStructure).toBe(expected);
+    expect(draft.organizationId).toBe(claims.organizationId);
+  });
+
   it("does not auto-select new accounts for the status popup", () => {
     const draft = buildAccountRecordDraft({
       storageId: "new-account",

@@ -23,6 +23,7 @@ export function buildDashboardStateSignature(state: DashboardState): string {
         account.showInStatusBar ? "1" : "0",
         account.lastQuotaAt ?? 0,
         account.quotaRefreshFailed ? "1" : "0",
+        account.quotaWorkspaceMismatch ? "1" : "0",
         account.quotaHttpStatus ?? "",
         account.quotaRetryAt ?? "",
         account.resetCreditsAvailable ?? "",

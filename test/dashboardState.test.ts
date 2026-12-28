@@ -16,6 +16,21 @@ import { normalizeQuotaSummary } from "../src/utils/quotaWindows";
 const account = { id: "example", email: "dev@example.com", isActive: true, createdAt: 1, updatedAt: 1 };
 
 describe("buildDashboardState", () => {
+  it("publishes a localized workspace recovery action for existing mismatch records only", async () => {
+    const saved = { ...account, quotaError: { code: "workspace_identity_mismatch", message: "old message", timestamp: 1 } };
+    const state = await buildDashboardState({
+      listAccounts: async () => [saved, { ...account, id: "other", isActive: false }],
+      getDashboardAccountOrder: async () => [],
+      getIndexHealthSummary: async () => ({ status: "healthy" as const, availableBackups: 0 }),
+      getTokens: async () => undefined
+    } as Parameters<typeof buildDashboardState>[0], new ExtensionSettingsStore(), "", { announcements: [], unreadIds: [] });
+    expect(state.accounts.find((item) => item.id === saved.id)).toMatchObject({
+      quotaWorkspaceMismatch: true, healthMessage: state.copy.quotaWorkspaceMismatch
+    });
+    expect(state.accounts.find((item) => item.id === "other")?.quotaWorkspaceMismatch).toBe(false);
+    expect(getDashboardCopy("zh").quotaWorkspaceMismatch).toContain("重新授权");
+  });
+
   it("publishes a 429 retry deadline only on the affected workspace and includes changes in the signature", async () => {
     const retryAt = 4_073_000_000_000;
     const accounts = [

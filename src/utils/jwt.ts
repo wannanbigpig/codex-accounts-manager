@@ -155,6 +155,52 @@ export function extractClaims(idToken: string, accessToken?: string): DecodedAut
   return claims;
 }
 
+// A refresh may retain an old ID token. Only a later grant for the same user can
+// supersede its workspace. Compare issuance times, not wall time, so restarting
+// or expiring the access token cannot move the session back to the old account.
+export function renewedWorkspaceClaims(idToken: string, accessToken: string): DecodedAuthClaims | undefined {
+  let identity: Record<string, unknown>;
+  let access: Record<string, unknown>;
+  try {
+    identity = decodeJwtPayload(idToken);
+    access = decodeJwtPayload(accessToken);
+  } catch {
+    // A missing claim is not evidence of a workspace change. In particular,
+    // renewal can replace an unreadable old ID token with a valid one.
+    return undefined;
+  }
+  const expiry = identity["exp"];
+  const issued = access["iat"];
+  if (typeof expiry !== "number" || expiry <= 0 || typeof issued !== "number" || issued < expiry) {
+    return undefined;
+  }
+  const old = extractClaims(idToken);
+  const current = extractClaims(accessToken, accessToken);
+  if (!old.accountId || !current.accountId || old.accountId === current.accountId ||
+    !old.userId || old.userId !== current.userId ||
+    (old.email && current.email && old.email.toLowerCase() !== current.email.toLowerCase()) ||
+    (identity["sub"] && access["sub"] && identity["sub"] !== access["sub"])) {
+    return undefined;
+  }
+  return {
+    ...current,
+    email: old.email ?? current.email,
+    authProvider: old.authProvider ?? current.authProvider,
+    loginAt: old.loginAt ?? current.loginAt
+  };
+}
+
+/** Keep explicit saved workspace bindings and raw OAuth validation independent. */
+export function extractStoredClaims(tokens: { idToken: string; accessToken?: string; accountId?: string }): DecodedAuthClaims {
+  if (tokens.accessToken && tokens.accountId) {
+    const renewed = renewedWorkspaceClaims(tokens.idToken, tokens.accessToken);
+    if (renewed?.accountId === tokens.accountId) {
+      return renewed;
+    }
+  }
+  return extractClaims(tokens.idToken, tokens.accessToken);
+}
+
 /**
  * 获取令牌过期时间 (Unix 秒)
  *

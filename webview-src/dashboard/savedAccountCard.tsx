@@ -69,7 +69,7 @@ export function SavedAccountCard(props: {
   const emailDisplay = getSensitiveDisplayValue(account.email, privacyMode, "email");
   const backEmailDisplay = getSensitiveDisplayValue(account.email, privacyMode, "email");
   const selectionLabel = props.selected ? copy.deselectAccount : copy.selectAccount;
-  const showReauthorizeButton = account.healthKind === "reauthorize" && !account.dismissedHealth;
+  const showReauthorizeButton = (account.healthKind === "reauthorize" || account.quotaWorkspaceMismatch) && !account.dismissedHealth;
   const [flipped, setFlipped] = useState(false);
   const showResyncButton = account.healthKind !== "reauthorize";
   const resyncButtonLabel =
@@ -96,6 +96,7 @@ export function SavedAccountCard(props: {
   const validRetry = retryAt && Number.isFinite(retryAt.getTime()) ? retryAt : undefined;
   const refreshStatus = account.quotaHttpStatus === 429 && (!validRetry || validRetry.getTime() > now)
     ? copy.quotaRefreshRateLimited
+    : account.quotaWorkspaceMismatch ? copy.quotaWorkspaceMismatch
     : refreshFailed ? (account.lastQuotaAt ? copy.quotaRefreshStale : copy.quotaRefreshFailed)
       : account.lastQuotaAt ? copy.quotaRefreshSuccess : undefined;
   const stopFlip = (event: Event): void => {
@@ -221,6 +222,7 @@ export function SavedAccountCard(props: {
           {refreshStatus ? (
             <div class="saved-credits-line" role="status">
               {refreshStatus}
+              {account.quotaWorkspaceMismatch && account.lastQuotaAt ? <> · {copy.quotaRefreshStale}</> : null}
               {account.quotaHttpStatus === 429 && validRetry ? (
                 <> · {copy.quotaRefreshRetryAt} <time dateTime={validRetry.toISOString()}>{validRetry.toLocaleString()}</time></>
               ) : null}

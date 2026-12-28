@@ -32,6 +32,21 @@ describe("fetchRemoteAccountProfile", () => {
     fetchWithTimeoutMock.mockReset();
   });
 
+  it("does not cache a late profile after the current import stopped waiting", async () => {
+    const token = createJwt({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_import" } });
+    const tokens = { idToken: token, accessToken: token, accountId: "acct_import" };
+    const controller = new AbortController();
+    const profile = (name: string) => Response.json({ accounts: [{ id: "acct_import", name, structure: "personal" }] });
+    fetchWithTimeoutMock.mockImplementationOnce(async () => {
+      controller.abort();
+      return profile("Outdated");
+    }).mockResolvedValueOnce(profile("Fresh"));
+    await expect(fetchRemoteAccountProfile(tokens, { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchWithTimeoutMock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+    expect((await fetchRemoteAccountProfile(tokens))?.accountName).toBe("Fresh");
+    expect(fetchWithTimeoutMock).toHaveBeenCalledTimes(2);
+  });
+
   it("repairs a stale Team accountId by selecting the saved Personal structure", async () => {
     const tokens: CodexTokens = {
       idToken: createJwt({

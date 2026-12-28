@@ -109,6 +109,7 @@ export interface DashboardCopy {
   tokenAutomationQuota: string;
   quotaRefreshSuccess: string;
   quotaRefreshFailed: string;
+  quotaWorkspaceMismatch: string;
   quotaRefreshStale: string;
   quotaRefreshRateLimited: string;
   quotaRefreshRetryAt: string;
@@ -406,6 +407,7 @@ export interface DashboardAccountViewModel {
   lastTokenRefreshError?: string;
   lastQuotaAt?: number;
   quotaRefreshFailed?: boolean;
+  quotaWorkspaceMismatch?: boolean;
   quotaHttpStatus?: number;
   quotaRetryAt?: number;
   resetCreditsAvailable?: number;

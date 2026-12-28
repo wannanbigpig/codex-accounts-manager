@@ -1,6 +1,6 @@
 import type { CodexAccountRecord, CodexQuotaHistoryPoint, CodexQuotaHistoryWindow, CodexQuotaSummary, CodexTokens } from "../core/types";
 import { workspaceKind } from "../services/workspaceIdentity";
-import { extractClaims } from "../utils/jwt";
+import { extractStoredClaims } from "../utils/jwt";
 
 export const QUOTA_HISTORY_DAYS = 30;
 const QUOTA_HISTORY_RETENTION_MS = QUOTA_HISTORY_DAYS * 86400_000;
@@ -8,10 +8,10 @@ const MAX_POINTS = 1000;
 const RESET_TIME_TOLERANCE_MS = 60_000;
 
 function historyScope(account: CodexAccountRecord, tokens?: CodexTokens): string {
-  let claims: ReturnType<typeof extractClaims> | undefined;
+  let claims: ReturnType<typeof extractStoredClaims> | undefined;
   if (tokens) {
     try {
-      claims = extractClaims(tokens.idToken, tokens.accessToken);
+      claims = extractStoredClaims(tokens);
     } catch {
       // Legacy records can still have a verified saved workspace ID.
     }

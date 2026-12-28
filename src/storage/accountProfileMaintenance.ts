@@ -1,5 +1,5 @@
 import type { CodexAccountRecord, CodexQuotaSummary, CodexTokens } from "../core/types";
-import { extractClaims } from "../utils/jwt";
+import { extractStoredClaims } from "../utils/jwt";
 import { normalizeQuotaSummary } from "../utils/quotaWindows";
 import { isFreePlanType, normalizePlanType } from "../utils/quotaLabels";
 import {
@@ -92,7 +92,7 @@ export function syncLoginAtFromTokens(account: CodexAccountRecord, tokens: Codex
     return;
   }
 
-  const claims = extractClaims(tokens.idToken, tokens.accessToken);
+  const claims = extractStoredClaims(tokens);
   account.loginAt = claims.loginAt ?? account.loginAt;
 }
 
@@ -108,7 +108,7 @@ export function applyRemoteProfileFromTokens(params: {
   allowAccountIdRepair?: boolean;
   preservePlanType?: boolean;
 }): boolean {
-  const claims = extractClaims(params.tokens.idToken, params.tokens.accessToken);
+  const claims = extractStoredClaims(params.tokens);
   return applyRemoteProfileToAccount({
     account: params.account,
     claims,

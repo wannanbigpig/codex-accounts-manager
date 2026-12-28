@@ -4,7 +4,7 @@ import { restoreSharedTokens } from "../../storage/sharedAccounts";
 import { requireSharedAccountEntry, toSharedEntries } from "../../storage/sharedAccountsImport";
 import { buildAccountStorageId, conflictsWithAccessTokenIdentity } from "../../utils/accountIdentity";
 import { runWithConcurrencyLimit } from "../../utils/concurrency";
-import { extractClaims } from "../../utils/jwt";
+import { extractStoredClaims } from "../../utils/jwt";
 
 export async function probeSharedImportQuotas(input: unknown, selected: number[], validIndexes: number[]): Promise<CodexImportQuotaProbe[]> {
   const entries = toSharedEntries(input);
@@ -14,7 +14,7 @@ export async function probeSharedImportQuotas(input: unknown, selected: number[]
   await runWithConcurrencyLimit(indexes, 2, async (index, position) => {
     try {
       const tokens = restoreSharedTokens(requireSharedAccountEntry(entries[index]));
-      const claims = extractClaims(tokens.idToken, tokens.accessToken);
+      const claims = extractStoredClaims(tokens);
       if (
         !claims.email || !claims.accountId || (tokens.accountId && tokens.accountId !== claims.accountId) ||
         conflictsWithAccessTokenIdentity(claims, tokens.accessToken)

@@ -3,7 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { randomUUID } from "crypto";
 import type { CodexAccountRecord, CodexQuotaSummary, CodexTokens, SharedCodexAccountJson } from "../core/types";
-import { extractClaims } from "../utils/jwt";
+import { extractStoredClaims } from "../utils/jwt";
 import { normalizePlanType } from "../utils/quotaLabels";
 import { withCredentialLock } from "./credentialLocks";
 
@@ -490,7 +490,7 @@ function safeExtractMirrorClaims(tokens: Partial<CodexTokens> | undefined):
   }
 
   try {
-    const claims = extractClaims(tokens.idToken, tokens.accessToken);
+    const claims = extractStoredClaims({ ...tokens, idToken: tokens.idToken });
     return {
       email: normalizeEmail(claims.email),
       userId: claims.userId,

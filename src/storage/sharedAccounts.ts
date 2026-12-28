@@ -1,7 +1,7 @@
 import { AccountError, ErrorCode } from "../core/errors";
 import type { CodexAccountRecord, CodexQuotaSummary, CodexTokens, SharedCodexAccountJson } from "../core/types";
 import { resolveAccountStorageId } from "../utils/accountIdentity";
-import { extractClaims } from "../utils/jwt";
+import { extractStoredClaims } from "../utils/jwt";
 
 export function toSharedAccountJson(account: CodexAccountRecord, tokens: CodexTokens): SharedCodexAccountJson {
   return {
@@ -38,7 +38,7 @@ export function toSharedAccountJson(account: CodexAccountRecord, tokens: CodexTo
 
 export function previewSharedEntry(entry: SharedCodexAccountJson, accounts: readonly CodexAccountRecord[] = []): { storageId: string; email: string } {
   const restoredTokens = restoreSharedTokens(entry);
-  const claims = extractClaims(restoredTokens.idToken, restoredTokens.accessToken);
+  const claims = extractStoredClaims(restoredTokens);
   if (!claims.email) {
     throw new AccountError("Shared account JSON does not include a valid email in tokens", {
       code: ErrorCode.ACCOUNT_INVALID_DATA

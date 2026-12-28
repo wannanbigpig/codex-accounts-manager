@@ -1,9 +1,27 @@
 import { NetworkError, ErrorCode } from "../core/errors";
 import { fetch as undiciFetch } from "undici";
 import { getCodexProxyDispatcher } from "../infrastructure/config/proxyEnvironment";
+import { ACCOUNT_CHECK_URL, QUOTA_USAGE_URL, SUBSCRIPTION_ACCOUNTS_CHECK_URL, SUBSCRIPTIONS_URL, TOKEN_ENDPOINT } from "../infrastructure/config/apiEndpoints";
 
 const DEFAULT_FETCH_TIMEOUT_MS = 15000;
 const DEFAULT_RETRY_DELAYS_MS = [300, 800, 1500] as const;
+
+const ACCOUNT_READ_ENDPOINTS = new Set<string>([
+  ACCOUNT_CHECK_URL, QUOTA_USAGE_URL, SUBSCRIPTION_ACCOUNTS_CHECK_URL, SUBSCRIPTIONS_URL
+]);
+let developmentAccountFetch: typeof fetch | undefined;
+
+export function setDevelopmentAccountFetch(transport: typeof fetch | undefined): void {
+  developmentAccountFetch = transport;
+}
+
+function isDevelopmentAccountRequest(input: string, init: RequestInit): boolean {
+  if (init.method === "GET") {
+    return ACCOUNT_READ_ENDPOINTS.has(input.split("?")[0]!);
+  }
+  return input === TOKEN_ENDPOINT && init.method === "POST" && typeof init.body === "string" &&
+    new URLSearchParams(init.body).get("grant_type") === "authorization_code";
+}
 
 export interface RetryWithBackoffOptions<T> {
   delaysMs?: readonly number[];
@@ -49,6 +67,13 @@ export async function fetchWithTimeout(
           dispatcher
         } as Parameters<typeof undiciFetch>[1]
       )) as unknown as Response;
+    } else if (developmentAccountFetch && typeof input === "string" && isDevelopmentAccountRequest(input, init)) {
+      // Never send browser session cookies alongside the selected workspace's bearer token.
+      const accountRequest: RequestInit & { cache: "no-store" } = {
+        ...init, credentials: "omit", cache: "no-store", signal: controller.signal,
+        ...(input === TOKEN_ENDPOINT ? { redirect: "error" as const } : {})
+      };
+      response = await developmentAccountFetch(input, accountRequest);
     } else {
       response = await fetch(input, { ...init, signal: controller.signal });
     }

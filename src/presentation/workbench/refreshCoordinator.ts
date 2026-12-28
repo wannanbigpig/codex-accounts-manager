@@ -1,6 +1,6 @@
 import * as path from "path";
 import * as vscode from "vscode";
-import { refreshImportedAccountQuota } from "../../commands";
+import { importCurrentAccount } from "../../commands";
 import { getAuthJsonPath, readAuthFile } from "../../codex";
 import { getErrorMessage } from "../../core";
 import type { AccountsRepository } from "../../storage";
@@ -11,7 +11,6 @@ import { AccountsStatusBarProvider, refreshDetailsPanel } from "../../ui";
 import { needsWindowReloadForAccount, setCurrentWindowRuntimeAccountId } from "./windowRuntimeAccount";
 import { buildWorkbenchRefreshSignature } from "./refreshSignature";
 import { getTokenAutomationSnapshot } from "./tokenAutomationState";
-import { promptWindowReloadForAccount } from "../../application/accounts/switchEffects";
 import { getWakeupService } from "./wakeupRegistration";
 
 type RefreshView = {
@@ -148,19 +147,7 @@ export class WorkbenchRefreshCoordinator {
           title: copy.title,
           cancellable: false
         },
-        async () => {
-          const account = await this.repo.importCurrentAuth();
-          this.lastObservedAuthIdentity = account.id;
-          const result = await refreshImportedAccountQuota(this.repo, account.id);
-          view.refresh();
-          await promptWindowReloadForAccount(account);
-
-          if (result.error) {
-            void vscode.window.showWarningMessage(copy.partial(account.email, result.error.message));
-          } else {
-            void vscode.window.showInformationMessage(copy.success(account.email));
-          }
-        }
+        () => importCurrentAccount(this.repo, view, copy)
       );
     } catch (error) {
       void vscode.window.showErrorMessage(copy.failed(getErrorMessage(error)));
